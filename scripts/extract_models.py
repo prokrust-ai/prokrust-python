@@ -43,6 +43,39 @@ DIGESTS = {
         "85d827bf44b4213e697ea49d863d60271510cf022cc1100362f3d2cc6b3b20d1",
     ],
 }
+# Verified standalone releases outside Chart.lock. Version, descriptor SHA-256, CRD SHA-256.
+STANDALONE = {
+    "github": [
+        "1.1.1",
+        "bd53b942f664a0ffb83b6d10e3aec9a98708a52fff36d7327ec4f820f8c4ed1b",
+        "cd654be5528f4310a75283a6f0706c418603df56da60d8528c7c992f0b3a97aa",
+    ],
+    "adls": [
+        "1.0.0",
+        "6acd064bfb7681ac68c51f10d74fcd97bd2b52c62f21cbb67a3dceb264418992",
+        "d50c7ab4d54f31653769cce95c849ace6e707ff648af8839a76286c258f62e22",
+    ],
+    "databricks": [
+        "1.0.0",
+        "210b19cea1dde9a54bb1579556bc1c7bd3202cb5cdf325b4fa2ddc8cbb42ac4f",
+        "49e99714c5265398fee48a76e0ca7a3cd4fbbafff449eaaa4b58effa8cc46985",
+    ],
+    "postgres": [
+        "1.0.0",
+        "73fa7f81c144fa9a15c5ce434d361cbd44260b624ab36d524e381dd13fe1e893",
+        "6b03db91fe8221c97683e032939e89f5bfefa9cf3f1a167464e2abc93e447be1",
+    ],
+    "redshift": [
+        "1.0.0",
+        "c49aa40bb63e5a05542a5df46bb628eb1a38e830dee314a1ab9197c3696f666d",
+        "fff5ac96cfa05b3329986d11bdddc7d6d943cd134f6d5440661acdcdaae3fd06",
+    ],
+    "snowflake": [
+        "1.0.0",
+        "1dd5b0a408a02ba1ad9111a1e6b8b7c9f86d7e5f6a4ccf7fc96f28b9d0d10dbf",
+        "478bdcb2601550d5dedae8b29449a6e5faea2d0f30a83c9eb846b1aa01379817",
+    ],
+}
 CORE = {
     "ArtifactStore",
     "BallistaCluster",
@@ -130,11 +163,80 @@ def extract(archive, fetch):
                 models[model] = normalize(json.loads(raw))
     if len(connections) != len(DIGESTS):
         raise ValueError("Incomplete connector schemas")
+    for provider, (release, descriptor_sha, crd_sha) in STANDALONE.items():
+        add_standalone(
+            models, connections, provider, release, descriptor_sha, crd_sha, fetch
+        )
     return {"crds": VERSION, "connections": connections, "models": models}
 
 
+def add_standalone(
+    models, connections, provider, release, descriptor_sha, crd_sha, fetch
+):
+    def pinned(filename, expected):
+        data = fetch(provider, release, filename)
+        if sha256(data).hexdigest() != expected:
+            raise ValueError(f"Unexpected {provider} {filename} digest")
+        return data
+
+    descriptor = json.loads(pinned("descriptor.json", descriptor_sha))
+    crd = yaml.safe_load(pinned("connection.yaml", crd_sha))["spec"]
+    (version,) = (v for v in crd["versions"] if v["storage"] and v["served"])
+    (resource,) = descriptor["connectionKinds"]
+    (selector,) = descriptor["selectorSchemas"]
+    kind = crd["names"]["kind"]
+    api_version = crd["group"] + "/" + version["name"]
+    if (
+        descriptor["providerId"] != "prokrust.ai/" + provider
+        or descriptor["release"] != release
+        or resource["apiVersion"] != api_version
+        or resource["kind"] != kind
+        or resource["plural"] != crd["names"]["plural"]
+        or resource["scope"] != crd["scope"]
+        or crd["scope"] != "Namespaced"
+        or kind in connections
+        or not kind.endswith("Connection")
+        or selector["schemaVersion"] != "v1"
+        or not selector["defaultForNew"]
+    ):
+        raise ValueError(f"Inconsistent {provider} descriptor and CRD")
+    spec_name = kind + "Spec"
+    selector_name = kind.removesuffix("Connection") + "Selector"
+    for model, pin, filename in (
+        (spec_name, resource["schema"], "connection-v1.json"),
+        (selector_name, selector, "selector-v1.json"),
+    ):
+        if (
+            pin["file"] != filename
+            or model in models
+            or not pin["sha256"].startswith("sha256:")
+        ):
+            raise ValueError(f"Invalid {provider} schema pin for {model}")
+        models[model] = normalize(json.loads(pinned(filename, pin["sha256"][7:])))
+    crd_spec = version["schema"]["openAPIV3Schema"]["properties"]["spec"]
+    if set(crd_spec["properties"]) != set(models[spec_name]["properties"]) or set(
+        crd_spec["required"]
+    ) != set(models[spec_name]["required"]):
+        raise ValueError(f"Inconsistent {provider} connection fields")
+    connections[kind] = {
+        "apiVersion": api_version,
+        "kind": kind,
+        "spec": spec_name,
+        "selector": selector_name,
+        "schemaVersion": selector["schemaVersion"],
+        "providerId": descriptor["providerId"],
+        "release": release,
+    }
+
+
 def fetch_schema(provider, release, file):
-    url = f"https://raw.githubusercontent.com/prokrust-ai/connector-{provider}/v{release}/charts/connector-{provider}/files/registry/{file}"
+    repo = f"prokrust-ai/connector-{provider}"
+    if file == "connection.yaml":
+        url = f"https://raw.githubusercontent.com/{repo}/v{release}/charts/prokrust-{provider}-crds/templates/connection.yaml"
+    elif provider in STANDALONE:
+        url = f"https://github.com/{repo}/releases/download/v{release}/{file}"
+    else:
+        url = f"https://raw.githubusercontent.com/{repo}/v{release}/charts/connector-{provider}/files/registry/{file}"
     with urlopen(url, timeout=30) as response:
         return response.read()
 

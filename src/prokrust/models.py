@@ -1,6 +1,7 @@
 """Typed Prokrust resource specs and connector selectors."""
 # Generated from scripts/models.json by scripts/generate_models.py. Do not edit.
 
+import re
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
@@ -9,10 +10,9 @@ from pydantic import Field, model_validator
 from ._model import ControlModel, Spec
 
 
-class BigQueryConnectionAuthMode(StrEnum):
-    SERVICE_ACCOUNT_KEY = "serviceAccountKey"
-    IMPERSONATION = "impersonation"
+class AdlsConnectionAuthMode(StrEnum):
     FEDERATION = "federation"
+    CLIENT_SECRET = "clientSecret"
 
 
 class SecretRef(ControlModel):
@@ -31,6 +31,81 @@ class PlacementTemplateRef(ControlModel):
         str,
         Field(pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63, min_length=1),
     ]
+
+
+class AdlsConnectionSpec(Spec):
+    account_name: Annotated[str, Field(pattern="^[a-z0-9]{3,24}$", max_length=24)] = (
+        Field(validation_alias="accountName", serialization_alias="accountName")
+    )
+    auth_mode: Annotated[AdlsConnectionAuthMode, Field(strict=False)] = Field(
+        validation_alias="authMode", serialization_alias="authMode"
+    )
+    client_id: Annotated[
+        str,
+        Field(
+            pattern="^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$",
+            max_length=36,
+        ),
+    ] = Field(validation_alias="clientId", serialization_alias="clientId")
+    credentials_secret_ref: SecretRef | None = Field(
+        default=None,
+        validation_alias="credentialsSecretRef",
+        serialization_alias="credentialsSecretRef",
+    )
+    file_system: Annotated[
+        str, Field(pattern="^[a-z0-9]+(-[a-z0-9]+)*$", max_length=63, min_length=3)
+    ] = Field(validation_alias="fileSystem", serialization_alias="fileSystem")
+    files: Annotated[
+        list[
+            Annotated[
+                str,
+                Field(
+                    pattern="^([A-Za-z0-9_][A-Za-z0-9_.=-]*/)*[A-Za-z0-9_][A-Za-z0-9_.=-]*[.](csv|parquet)$",
+                    max_length=512,
+                ),
+            ]
+        ],
+        Field(max_length=64, min_length=1),
+    ]
+    placement_template_ref: PlacementTemplateRef | None = Field(
+        default=None,
+        validation_alias="placementTemplateRef",
+        serialization_alias="placementTemplateRef",
+    )
+    tenant_id: Annotated[
+        str,
+        Field(
+            pattern="^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$",
+            max_length=36,
+        ),
+    ] = Field(validation_alias="tenantId", serialization_alias="tenantId")
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if (self.auth_mode == "federation") != (self.credentials_secret_ref is None):
+            raise ValueError(
+                "Omit the secret reference for federation and supply it for other modes"
+            )
+
+        if self.files is not None and len(self.files) != len(set(self.files)):
+            raise ValueError("Duplicate item in files")
+        return self
+
+
+class AdlsSelector(ControlModel):
+    path: Annotated[
+        str,
+        Field(
+            pattern="^([A-Za-z0-9_][A-Za-z0-9_.=-]*/)*[A-Za-z0-9_][A-Za-z0-9_.=-]*[.](csv|parquet)$",
+            max_length=512,
+        ),
+    ]
+
+
+class BigQueryConnectionAuthMode(StrEnum):
+    SERVICE_ACCOUNT_KEY = "serviceAccountKey"
+    IMPERSONATION = "impersonation"
+    FEDERATION = "federation"
 
 
 class BigQueryConnectionSpec(Spec):
@@ -94,8 +169,6 @@ class BigQueryConnectionSpec(Spec):
 
     @model_validator(mode="after")
     def _validate_options(self) -> Self:
-        if len(self.datasets) != len(set(self.datasets)):
-            raise ValueError("Duplicate dataset")
         if (self.auth_mode == "federation") != (self.federation_audience is not None):
             raise ValueError("Only federation requires an audience")
 
@@ -103,6 +176,9 @@ class BigQueryConnectionSpec(Spec):
             self.credentials_secret_ref is not None
         ):
             raise ValueError("Only serviceAccountKey requires a secret reference")
+
+        if self.datasets is not None and len(self.datasets) != len(set(self.datasets)):
+            raise ValueError("Duplicate item in datasets")
         return self
 
 
@@ -120,6 +196,84 @@ class BigQuerySelector(ControlModel):
         Annotated[str, Field(pattern="^[A-Za-z0-9_-]+$", max_length=256, min_length=1)]
         | None
     ) = None
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if (self.kind == "table") != (self.table is not None):
+            raise ValueError("Only a table selector requires a table")
+        return self
+
+
+class DatabricksConnectionAuthMode(StrEnum):
+    FEDERATION = "federation"
+    TOKEN = "token"
+    OAUTH_M2M = "oauthM2M"
+
+
+class DatabricksConnectionSpec(Spec):
+    auth_mode: Annotated[DatabricksConnectionAuthMode, Field(strict=False)] = Field(
+        validation_alias="authMode", serialization_alias="authMode"
+    )
+    catalog: Annotated[str, Field(pattern="^[A-Za-z0-9_-]+$", max_length=255)]
+    credentials_secret_ref: SecretRef | None = Field(
+        default=None,
+        validation_alias="credentialsSecretRef",
+        serialization_alias="credentialsSecretRef",
+    )
+    placement_template_ref: PlacementTemplateRef | None = Field(
+        default=None,
+        validation_alias="placementTemplateRef",
+        serialization_alias="placementTemplateRef",
+    )
+    principal: Annotated[str, Field(pattern="^[a-zA-Z0-9_+@.-]+$", max_length=255)]
+    schemas: Annotated[
+        list[Annotated[str, Field(pattern="^[A-Za-z0-9_-]+$", max_length=255)]],
+        Field(max_length=32, min_length=1),
+    ]
+    warehouse_id: Annotated[str, Field(pattern="^[0-9a-f]{16}$", max_length=16)] = (
+        Field(validation_alias="warehouseId", serialization_alias="warehouseId")
+    )
+    workspace_host: Annotated[
+        str,
+        Field(
+            pattern="^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?[.])+(cloud[.]databricks[.]com|azuredatabricks[.]net|gcp[.]databricks[.]com)$",
+            max_length=253,
+        ),
+    ] = Field(validation_alias="workspaceHost", serialization_alias="workspaceHost")
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if (self.auth_mode == "federation") != (self.credentials_secret_ref is None):
+            raise ValueError(
+                "Omit the secret reference for federation and supply it for other modes"
+            )
+
+        if self.auth_mode != "token" and not re.fullmatch(
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            self.principal,
+        ):
+            raise ValueError(
+                "Federation and OAuth require a service principal application UUID"
+            )
+
+        if self.schemas is not None and len(self.schemas) != len(set(self.schemas)):
+            raise ValueError("Duplicate item in schemas")
+        return self
+
+
+class DatabricksSelectorKind(StrEnum):
+    SCHEMA = "schema"
+    TABLE = "table"
+
+
+class DatabricksSelector(ControlModel):
+    kind: Annotated[DatabricksSelectorKind, Field(strict=False)]
+    schema_: Annotated[str, Field(pattern="^[A-Za-z0-9_-]+$", max_length=255)] = Field(
+        validation_alias="schema", serialization_alias="schema"
+    )
+    table: Annotated[str, Field(pattern="^[A-Za-z0-9_-]+$", max_length=255)] | None = (
+        None
+    )
 
     @model_validator(mode="after")
     def _validate_options(self) -> Self:
@@ -185,6 +339,75 @@ class GCSSelectorKind(StrEnum):
 class GCSSelector(ControlModel):
     kind: Annotated[GCSSelectorKind, Field(strict=False)]
     path: Annotated[str, Field(max_length=1024)]
+
+
+class GitHubConnectionFile(ControlModel):
+    bytes: Annotated[int, Field(ge=1, le=104857600)]
+    path: Annotated[
+        str,
+        Field(
+            pattern="^([A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*[.](csv|parquet)$",
+            max_length=512,
+        ),
+    ]
+    sha256: Annotated[
+        str, Field(pattern="^[0-9a-f]{64}$", max_length=64, min_length=64)
+    ]
+
+
+class GitHubConnectionSpec(Spec):
+    commit: Annotated[
+        str, Field(pattern="^[0-9a-f]{40}$", max_length=40, min_length=40)
+    ]
+    credentials_secret_ref: SecretRef | None = Field(
+        default=None,
+        validation_alias="credentialsSecretRef",
+        serialization_alias="credentialsSecretRef",
+    )
+    files: Annotated[list[GitHubConnectionFile], Field(max_length=64, min_length=1)]
+    host: (
+        Annotated[
+            str,
+            Field(
+                pattern="^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?[.])+[a-z]([-a-z0-9]{0,61}[a-z0-9])?$",
+                max_length=253,
+            ),
+        ]
+        | None
+    ) = None
+    placement_template_ref: PlacementTemplateRef | None = Field(
+        default=None,
+        validation_alias="placementTemplateRef",
+        serialization_alias="placementTemplateRef",
+    )
+    repository: Annotated[
+        str,
+        Field(
+            pattern="^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$",
+            max_length=140,
+        ),
+    ]
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if (
+            self.host not in (None, "github.com")
+            and self.credentials_secret_ref is None
+        ):
+            raise ValueError("A custom GitHub host requires a secret reference")
+        if len({file.path for file in self.files}) != len(self.files):
+            raise ValueError("Duplicate GitHub file path")
+        return self
+
+
+class GitHubSelector(ControlModel):
+    path: Annotated[
+        str,
+        Field(
+            pattern="^([A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*[.](csv|parquet)$",
+            max_length=512,
+        ),
+    ]
 
 
 class IcebergConnectionCatalogAuth(StrEnum):
@@ -354,6 +577,172 @@ class PaimonSelector(ControlModel):
         return self
 
 
+class PostgresConnectionAuthMode(StrEnum):
+    PASSWORD = "password"
+    CLIENT_CERTIFICATE = "clientCertificate"
+
+
+class PostgresConnectionSpec(Spec):
+    auth_mode: Annotated[PostgresConnectionAuthMode, Field(strict=False)] = Field(
+        validation_alias="authMode", serialization_alias="authMode"
+    )
+    credentials_secret_ref: SecretRef = Field(
+        validation_alias="credentialsSecretRef",
+        serialization_alias="credentialsSecretRef",
+    )
+    database: Annotated[str, Field(pattern="^[A-Za-z_][A-Za-z0-9_.-]*$", max_length=63)]
+    host: Annotated[
+        str,
+        Field(
+            pattern="^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?[.])+[a-z]([-a-z0-9]{0,61}[a-z0-9])?$",
+            max_length=253,
+        ),
+    ]
+    placement_template_ref: PlacementTemplateRef | None = Field(
+        default=None,
+        validation_alias="placementTemplateRef",
+        serialization_alias="placementTemplateRef",
+    )
+    port: Annotated[int, Field(ge=1, le=65535)]
+    role: Annotated[str, Field(pattern="^[A-Za-z_][A-Za-z0-9_.-]*$", max_length=63)]
+    schemas: Annotated[
+        list[Annotated[str, Field(pattern="^[A-Za-z_][A-Za-z0-9_]*$", max_length=63)]],
+        Field(max_length=32, min_length=1),
+    ]
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if any(
+            schema.startswith("pg_") or schema == "information_schema"
+            for schema in self.schemas
+        ):
+            raise ValueError("System schemas are unavailable")
+
+        if self.schemas is not None and len(self.schemas) != len(set(self.schemas)):
+            raise ValueError("Duplicate item in schemas")
+        return self
+
+
+class PostgresSelectorKind(StrEnum):
+    SCHEMA = "schema"
+    TABLE = "table"
+
+
+class PostgresSelector(ControlModel):
+    kind: Annotated[PostgresSelectorKind, Field(strict=False)]
+    schema_: Annotated[
+        str, Field(pattern="^[A-Za-z_][A-Za-z0-9_]*$", max_length=63)
+    ] = Field(validation_alias="schema", serialization_alias="schema")
+    table: (
+        Annotated[str, Field(pattern="^[A-Za-z_][A-Za-z0-9_]*$", max_length=63)] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if (self.kind == "table") != (self.table is not None):
+            raise ValueError("Only a table selector requires a table")
+        return self
+
+
+class RedshiftConnectionAuthMode(StrEnum):
+    IAM = "iam"
+    SECRETS_MANAGER = "secretsManager"
+
+
+class RedshiftConnectionTargetType(StrEnum):
+    CLUSTER = "cluster"
+    WORKGROUP = "workgroup"
+
+
+class RedshiftConnectionSpec(Spec):
+    auth_mode: Annotated[RedshiftConnectionAuthMode, Field(strict=False)] = Field(
+        validation_alias="authMode", serialization_alias="authMode"
+    )
+    database: Annotated[str, Field(pattern="^[a-z_][a-z0-9_]*$", max_length=127)]
+    expected_user: Annotated[
+        str, Field(pattern="^[a-zA-Z0-9_:@.+-]+$", max_length=128)
+    ] = Field(validation_alias="expectedUser", serialization_alias="expectedUser")
+    placement_template_ref: PlacementTemplateRef | None = Field(
+        default=None,
+        validation_alias="placementTemplateRef",
+        serialization_alias="placementTemplateRef",
+    )
+    region: Annotated[str, Field(pattern="^[a-z]{2}(-[a-z]+)+-[0-9]+$", max_length=64)]
+    role_arn: Annotated[
+        str,
+        Field(
+            pattern="^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$",
+            max_length=512,
+        ),
+    ] = Field(validation_alias="roleArn", serialization_alias="roleArn")
+    schemas: Annotated[
+        list[Annotated[str, Field(pattern="^[a-z_][a-z0-9_]*$", max_length=127)]],
+        Field(max_length=32, min_length=1),
+    ]
+    secret_arn: (
+        Annotated[
+            str,
+            Field(
+                pattern="^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[a-zA-Z0-9]{6}$",
+                max_length=512,
+            ),
+        ]
+        | None
+    ) = Field(
+        default=None, validation_alias="secretArn", serialization_alias="secretArn"
+    )
+    target_name: Annotated[
+        str, Field(pattern="^[a-z][a-z0-9]*(-[a-z0-9]+)*$", max_length=63)
+    ] = Field(validation_alias="targetName", serialization_alias="targetName")
+    target_type: Annotated[RedshiftConnectionTargetType, Field(strict=False)] = Field(
+        validation_alias="targetType", serialization_alias="targetType"
+    )
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if (self.auth_mode == "secretsManager") != (self.secret_arn is not None):
+            raise ValueError("Only secretsManager requires a secret ARN")
+        if self.secret_arn is not None:
+            _, partition, _, _, account, _ = self.role_arn.split(":", 5)
+            if not self.secret_arn.startswith(
+                f"arn:{partition}:secretsmanager:{self.region}:{account}:secret:"
+            ):
+                raise ValueError(
+                    "Secret must match the role account, partition and target region"
+                )
+
+        if any(
+            schema.startswith("pg_") or schema == "information_schema"
+            for schema in self.schemas
+        ):
+            raise ValueError("System schemas are unavailable")
+
+        if self.schemas is not None and len(self.schemas) != len(set(self.schemas)):
+            raise ValueError("Duplicate item in schemas")
+        return self
+
+
+class RedshiftSelectorKind(StrEnum):
+    SCHEMA = "schema"
+    TABLE = "table"
+
+
+class RedshiftSelector(ControlModel):
+    kind: Annotated[RedshiftSelectorKind, Field(strict=False)]
+    schema_: Annotated[str, Field(pattern="^[a-z_][a-z0-9_]*$", max_length=127)] = (
+        Field(validation_alias="schema", serialization_alias="schema")
+    )
+    table: (
+        Annotated[str, Field(pattern="^[a-z_][a-z0-9_]*$", max_length=127)] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if (self.kind == "table") != (self.table is not None):
+            raise ValueError("Only a table selector requires a table")
+        return self
+
+
 class S3ConnectionSpec(Spec):
     bucket: Annotated[
         str, Field(pattern="^[a-z0-9][a-z0-9.-]*[a-z0-9]$", max_length=63, min_length=3)
@@ -390,6 +779,87 @@ class S3Selector(ControlModel):
     path: Annotated[str, Field(max_length=1024)]
 
 
+class SnowflakeConnectionAuthMode(StrEnum):
+    FEDERATION = "federation"
+    TOKEN = "token"
+
+
+class SnowflakeConnectionSpec(Spec):
+    account_host: Annotated[
+        str,
+        Field(
+            pattern="^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?[.])+snowflakecomputing[.]com$",
+            max_length=253,
+        ),
+    ] = Field(validation_alias="accountHost", serialization_alias="accountHost")
+    auth_mode: Annotated[SnowflakeConnectionAuthMode, Field(strict=False)] = Field(
+        validation_alias="authMode", serialization_alias="authMode"
+    )
+    credentials_secret_ref: SecretRef | None = Field(
+        default=None,
+        validation_alias="credentialsSecretRef",
+        serialization_alias="credentialsSecretRef",
+    )
+    database: Annotated[
+        str, Field(pattern="^[A-Za-z_][A-Za-z0-9_$]{0,254}$", max_length=255)
+    ]
+    expected_user: Annotated[
+        str, Field(pattern="^[A-Za-z_][A-Za-z0-9_$]{0,254}$", max_length=255)
+    ] = Field(validation_alias="expectedUser", serialization_alias="expectedUser")
+    placement_template_ref: PlacementTemplateRef | None = Field(
+        default=None,
+        validation_alias="placementTemplateRef",
+        serialization_alias="placementTemplateRef",
+    )
+    role: Annotated[
+        str, Field(pattern="^[A-Za-z_][A-Za-z0-9_$]{0,254}$", max_length=255)
+    ]
+    schemas: Annotated[
+        list[
+            Annotated[
+                str, Field(pattern="^[A-Za-z_][A-Za-z0-9_$]{0,254}$", max_length=255)
+            ]
+        ],
+        Field(max_length=64, min_length=1),
+    ]
+    warehouse: Annotated[
+        str, Field(pattern="^[A-Za-z_][A-Za-z0-9_$]{0,254}$", max_length=255)
+    ]
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if (self.auth_mode == "federation") != (self.credentials_secret_ref is None):
+            raise ValueError(
+                "Omit the secret reference for federation and supply it for other modes"
+            )
+
+        if self.schemas is not None and len(self.schemas) != len(set(self.schemas)):
+            raise ValueError("Duplicate item in schemas")
+        return self
+
+
+class SnowflakeSelectorKind(StrEnum):
+    SCHEMA = "schema"
+    TABLE = "table"
+
+
+class SnowflakeSelector(ControlModel):
+    kind: Annotated[SnowflakeSelectorKind, Field(strict=False)]
+    schema_: Annotated[
+        str, Field(pattern="^[A-Za-z_][A-Za-z0-9_$]{0,254}$", max_length=255)
+    ] = Field(validation_alias="schema", serialization_alias="schema")
+    table: (
+        Annotated[str, Field(pattern="^[A-Za-z_][A-Za-z0-9_$]{0,254}$", max_length=255)]
+        | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        if (self.kind == "table") != (self.table is not None):
+            raise ValueError("Only a table selector requires a table")
+        return self
+
+
 class SyntheticConnectionSpec(Spec):
     partitions: Annotated[int, Field(ge=1, le=100000)]
     placement_template_ref: PlacementTemplateRef | None = Field(
@@ -412,19 +882,31 @@ class SyntheticSelector(ControlModel):
 
 
 ConnectionSpec = (
-    BigQueryConnectionSpec
+    AdlsConnectionSpec
+    | BigQueryConnectionSpec
+    | DatabricksConnectionSpec
     | GCSConnectionSpec
+    | GitHubConnectionSpec
     | IcebergConnectionSpec
     | PaimonConnectionSpec
+    | PostgresConnectionSpec
+    | RedshiftConnectionSpec
     | S3ConnectionSpec
+    | SnowflakeConnectionSpec
     | SyntheticConnectionSpec
 )
 SelectorConfig = (
-    BigQuerySelector
+    AdlsSelector
+    | BigQuerySelector
+    | DatabricksSelector
     | GCSSelector
+    | GitHubSelector
     | IcebergSelector
     | PaimonSelector
+    | PostgresSelector
+    | RedshiftSelector
     | S3Selector
+    | SnowflakeSelector
     | SyntheticSelector
 )
 
@@ -446,17 +928,35 @@ class SourceSelector(ControlModel):
 
 
 _PROVIDERS = {
+    "AdlsConnection": (
+        "azure.sources.prokrust.ai/v1beta1",
+        "v1",
+        AdlsConnectionSpec,
+        AdlsSelector,
+    ),
     "BigQueryConnection": (
         "google.sources.prokrust.ai/v1beta1",
         "v1",
         BigQueryConnectionSpec,
         BigQuerySelector,
     ),
+    "DatabricksConnection": (
+        "sources.prokrust.ai/v1beta1",
+        "v1",
+        DatabricksConnectionSpec,
+        DatabricksSelector,
+    ),
     "GCSConnection": (
         "google.sources.prokrust.ai/v1beta1",
         "v1",
         GCSConnectionSpec,
         GCSSelector,
+    ),
+    "GitHubConnection": (
+        "sources.prokrust.ai/v1beta1",
+        "v1",
+        GitHubConnectionSpec,
+        GitHubSelector,
     ),
     "IcebergConnection": (
         "apache.sources.prokrust.ai/v1beta1",
@@ -470,11 +970,29 @@ _PROVIDERS = {
         PaimonConnectionSpec,
         PaimonSelector,
     ),
+    "PostgresConnection": (
+        "sources.prokrust.ai/v1beta1",
+        "v1",
+        PostgresConnectionSpec,
+        PostgresSelector,
+    ),
+    "RedshiftConnection": (
+        "aws.sources.prokrust.ai/v1beta1",
+        "v1",
+        RedshiftConnectionSpec,
+        RedshiftSelector,
+    ),
     "S3Connection": (
         "aws.sources.prokrust.ai/v1beta1",
         "v1",
         S3ConnectionSpec,
         S3Selector,
+    ),
+    "SnowflakeConnection": (
+        "sources.prokrust.ai/v1beta1",
+        "v1",
+        SnowflakeConnectionSpec,
+        SnowflakeSelector,
     ),
     "SyntheticConnection": (
         "sources.prokrust.ai/v1beta1",

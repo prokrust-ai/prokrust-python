@@ -2,6 +2,7 @@
 
 import base64
 import json
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -151,12 +152,37 @@ PROVIDERS = [
     ),
 ]
 
+CONNECTORS = json.loads(Path(__file__).with_name("connectors.json").read_text())
+GROUPS = {
+    "apache.sources": ("Iceberg", "Paimon"),
+    "aws.sources": ("S3", "Redshift"),
+    "azure.sources": ("Adls",),
+    "google.sources": ("GCS", "BigQuery"),
+    "sources": ("Synthetic", "GitHub", "Databricks", "Postgres", "Snowflake"),
+}
+
+
+def fixture_providers():
+    def model(name):
+        value = getattr(m, name).model_validate(CONNECTORS[name])
+        assert value.model_dump(mode="json", exclude_unset=True) == CONNECTORS[name]
+        return value
+
+    assert len(CONNECTORS) == 24
+    for group, names in GROUPS.items():
+        for provider in names:
+            yield (
+                group,
+                model(provider + "ConnectionSpec"),
+                model(provider + "Selector"),
+            )
+
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_all_provider_requests(server, asynchronous):
     settings, calls, replies = server
     async with client(settings, asynchronous) as c:
-        for group, spec, config in PROVIDERS:
+        for group, spec, config in [*PROVIDERS, *fixture_providers()]:
             kind = ConnectionType(
                 kind=type(spec).__name__.removesuffix("Spec"),
                 api_version=group + ".prokrust.ai/v1beta1",
@@ -191,6 +217,7 @@ async def test_all_provider_requests(server, asynchronous):
             result = await invoke(c.browse_connector_sources, kind, connection)
             selected = result.entries[0].selector
             assert selected == SourceSelector(schema_version="v1", config=config)
+            assert type(selected.config) is type(config)
             await invoke(c.inspect_connector_source, kind, connection, selected)
             assert (
                 json.loads(base64.b64decode(calls[-1][2]["selector"]["configJson"]))
@@ -295,3 +322,151 @@ async def test_wrong_spec_rejected_before_transport(server, asynchronous):
         with pytest.raises(ValidationError):
             await invoke(c.training.create, "item", train)
     assert calls == []
+
+
+def test_github_pins_and_authentication():
+    data = CONNECTORS["GitHubConnectionSpec"]
+    model = m.GitHubConnectionSpec
+    assert model(**data).credentials_secret_ref is None
+    assert model(**data, host="github.com").host == "github.com"
+    for host in ("github.com", "github.example.org"):
+        private = model(**data, host=host, credentials_secret_ref=SECRET)
+        assert private.credentials_secret_ref == SECRET
+    file = data["files"][0]
+    for changes in (
+        {"host": "github.example.org"},
+        {"host": "https://github.com"},
+        {"commit": "main"},
+        {"files": [file, dict(file, bytes=1)]},
+        {"files": [dict(file, sha256="short")]},
+        {"files": [dict(file, bytes=0)]},
+    ):
+        with pytest.raises(ValidationError):
+            model(**(data | changes))
+
+
+@pytest.mark.parametrize(
+    "name,mode",
+    [
+        ("Adls", "clientSecret"),
+        ("Snowflake", "token"),
+        ("Databricks", "token"),
+        ("Databricks", "oauthM2M"),
+    ],
+)
+def test_federation_and_secret_modes(name, mode):
+    key = name + "ConnectionSpec"
+    spec = getattr(m, key)
+    fields = dict(CONNECTORS[key], authMode="federation")
+    fields.pop("credentialsSecretRef", None)
+    if name == "Databricks":
+        with pytest.raises(ValidationError):
+            spec(**fields)
+        with pytest.raises(ValidationError):
+            spec(**dict(fields, authMode="oauthM2M"), credentials_secret_ref=SECRET)
+        fields["principal"] = "11111111-2222-3333-4444-555555555555"
+    assert spec(**fields).credentials_secret_ref is None
+    with pytest.raises(ValidationError):
+        spec(**fields, credentials_secret_ref=SECRET)
+    fields["authMode"] = mode
+    assert spec(**fields, credentials_secret_ref=SECRET).auth_mode == mode
+    with pytest.raises(ValidationError):
+        spec(**fields)
+    with pytest.raises(ValidationError):
+        spec(**fields, credentials_secret_ref=None)
+
+
+def test_database_auth_and_scope():
+    postgres = CONNECTORS["PostgresConnectionSpec"]
+    for mode in ("clientCertificate", "password"):
+        data = dict(postgres, authMode=mode)
+        assert m.PostgresConnectionSpec(**data).auth_mode == mode
+        del data["credentialsSecretRef"]
+        with pytest.raises(ValidationError):
+            m.PostgresConnectionSpec(**data)
+    redshift = dict(CONNECTORS["RedshiftConnectionSpec"])
+    with pytest.raises(ValidationError):
+        m.RedshiftConnectionSpec(**dict(redshift, region="eu-west-1"))
+    with pytest.raises(ValidationError):
+        m.RedshiftConnectionSpec(**dict(redshift, authMode="iam"))
+    del redshift["secretArn"]
+    with pytest.raises(ValidationError):
+        m.RedshiftConnectionSpec(**redshift)
+    assert m.RedshiftConnectionSpec(**dict(redshift, authMode="iam")).secret_arn is None
+    for model, fields in [
+        (m.PostgresConnectionSpec, postgres),
+        (m.RedshiftConnectionSpec, dict(redshift, authMode="iam")),
+    ]:
+        with pytest.raises(ValidationError):
+            model(**dict(fields, schemas=["pg_catalog"]))
+
+
+@pytest.mark.parametrize(
+    "name", ["Postgres", "Redshift", "Databricks", "Snowflake", "Adls"]
+)
+def test_unique_read_scope(name):
+    key = name + "ConnectionSpec"
+    rows = "files" if name == "Adls" else "schemas"
+    fields = CONNECTORS[key]
+    with pytest.raises(ValidationError):
+        getattr(m, key)(**(fields | {rows: fields[rows] * 2}))
+
+
+@pytest.mark.parametrize(
+    "model",
+    [m.DatabricksSelector, m.RedshiftSelector, m.PostgresSelector, m.SnowflakeSelector],
+)
+def test_sql_selectors(model):
+    browse = model(kind="schema", schema_="retail")
+    assert browse.model_dump(mode="json", exclude_unset=True) == {
+        "kind": "schema",
+        "schema": "retail",
+    }
+    for data in (
+        {"kind": "table"},
+        {"kind": "schema", "table": "invoices"},
+        {"kind": "table", "table": "bad.table"},
+        {"kind": "table", "table": None},
+    ):
+        with pytest.raises(ValidationError):
+            model(schema_="retail", **data)
+
+
+@pytest.mark.parametrize("model", [m.GitHubSelector, m.AdlsSelector])
+def test_file_selectors(model):
+    for path in (
+        "../outside.csv",
+        "/retail.csv",
+        "https://example.org/file.csv",
+        "folder/*",
+        "retail.txt",
+    ):
+        with pytest.raises(ValidationError):
+            model(path=path)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_same_shape_selectors_cannot_cross_providers(server, asynchronous):
+    settings, calls, _ = server
+    async with client(settings, asynchronous) as c:
+        for provider, config in [
+            ("GitHub", m.AdlsSelector(path="file.csv")),
+            (
+                "Postgres",
+                m.SnowflakeSelector(kind="table", schema_="retail", table="invoices"),
+            ),
+        ]:
+            kind = ConnectionType(
+                api_version="sources.prokrust.ai/v1beta1", kind=provider + "Connection"
+            )
+            selected = SourceSelector(schema_version="v1", config=config)
+            with pytest.raises(ValidationError):
+                m.TableSource(
+                    connection_ref=m.TableSourceConnectionRef(
+                        api_version=kind.api_version, kind=kind.kind, name="item"
+                    ),
+                    selector=selected,
+                )
+            with pytest.raises(TypeError):
+                await invoke(c.inspect_connector_source, kind, TARGET, selected)
+    assert not calls
