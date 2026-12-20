@@ -7,11 +7,11 @@ Read a workspace, submit training runs and preview batch predictions from Python
 In a virtual environment, install the stable release from [PyPI](https://pypi.org/project/prokrust/) and check the installed version.
 
 ```sh
-python -m pip install "prokrust==0.2.0"
+python -m pip install "prokrust==0.3.0"
 python -m pip show prokrust
 ```
 
-**Breaking change on main.** The examples below use typed models. Install this checkout with `python -m pip install .` and run the examples from its root. For the older dictionary and byte inputs in 0.2.0, see the [v0.2.0 guide](https://github.com/prokrust-ai/prokrust-python/tree/v0.2.0).
+**Breaking change in 0.3.0.** Both clients require typed models for resource specs, connectors, selectors and retry resources. Run the examples from the root of the [v0.3.0 source tree](https://github.com/prokrust-ai/prokrust-python/tree/v0.3.0) with the virtual environment active. For the older dictionary and byte inputs in 0.2.0, see the [v0.2.0 guide](https://github.com/prokrust-ai/prokrust-python/tree/v0.2.0).
 
 ## Read tables
 
