@@ -52,7 +52,20 @@ def server(tmp_path):
                 raw = raw[5:]
             body = json.loads(raw)
             assert self.headers["Connect-Protocol-Version"] == "1"
-            assert body["namespace"] == "work"
+            if self.path.endswith("/GetLicenseActivation"):
+                assert body == {}
+            elif body.get("scope") == "LICENSE_REPORT_SCOPE_INSTALLATION":
+                assert not body.get("namespace")
+            else:
+                workspace = next(
+                    (
+                        body[key]
+                        for key in ("rootRef", "ownerRef", "scope")
+                        if isinstance(body.get(key), dict)
+                    ),
+                    body,
+                )
+                assert workspace["namespace"] == "work"
             assert not self.headers.get("Cookie")
             calls.append((self.path, self.headers.get("Authorization"), body))
             status, payload = replies.pop(0)

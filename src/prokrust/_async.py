@@ -11,6 +11,7 @@ from connectrpc.compat import google_protobuf_json_codec
 from connectrpc.errors import ConnectError
 
 from . import _lifecycle as life
+from . import _reads as reads
 from ._authoring import (
     CONNECTION_LIMIT,
     SELECTOR_LIMIT,
@@ -32,8 +33,15 @@ from ._common import (
     succeeded,
 )
 from ._lifecycle import DeletionReview
+from ._reads import LicenseScope
 from ._streams import Download, LogTarget, log_request, validate_event, watch_identity
-from .api.v1alpha1 import providers_connect, providers_pb2, service_connect
+from .api.v1alpha1 import (
+    licensing_connect,
+    providers_connect,
+    providers_pb2,
+    service_connect,
+)
+from .api.v1alpha1 import licensing_pb2 as lic
 from .api.v1alpha1 import service_pb2 as pb
 from .api.v1alpha1.providers_pb2 import ConnectionType, SourceSelector
 
@@ -67,6 +75,7 @@ class AsyncClient:
         )
         base = self._config.origin
         self._catalog = service_connect.CatalogServiceClient(base, **options)
+        self._licensing = licensing_connect.LicensingServiceClient(base, **options)
         self._providers = providers_connect.ProviderCatalogServiceClient(
             base, **options
         )
@@ -835,6 +844,485 @@ class AsyncClient:
             self.predictions._service.delete_inference_endpoint, resource
         )
 
+    async def _resource_page(
+        self, method, size: int, token: str
+    ) -> pb.ListResourcesResponse:
+        if not 0 <= size <= 500:
+            raise ValueError("Resource page size must be 0..500")
+        request = pb.ListResourcesRequest(
+            namespace=self._config.namespace, page_size=size, page_token=token
+        )
+        page = await self._call(method, request)
+        reads.check_page(token, page.next_page_token, len(page.resources), size or 100)
+        reads.check_resources(self._config, page.resources)
+        return page
+
+    async def create_artifact_store(self, spec: dict) -> pb.Resource:
+        return await self._submit(self._catalog.create_artifact_store, "default", spec)
+
+    async def create_ballista_cluster(self, spec: dict) -> pb.Resource:
+        return await self._submit(
+            self._catalog.create_ballista_cluster, "default", spec
+        )
+
+    async def create_prokrust_policy(self, spec: dict) -> pb.Resource:
+        return await self._submit(self._catalog.create_prokrust_policy, "default", spec)
+
+    async def create_table_snapshot(self, name: str, spec: dict) -> pb.Resource:
+        return await self._submit(self._catalog.create_table_snapshot, name, spec)
+
+    async def create_graph_snapshot(self, name: str, spec: dict) -> pb.Resource:
+        return await self._submit(self._catalog.create_graph_snapshot, name, spec)
+
+    async def create_snapshot_build(self, name: str, spec: dict) -> pb.Resource:
+        return await self._submit(self._catalog.create_snapshot_build, name, spec)
+
+    async def create_training_study(self, name: str, spec: dict) -> pb.Resource:
+        return await self._submit(
+            self.training._service.create_training_study, name, spec
+        )
+
+    async def create_inference_endpoint(self, name: str, spec: dict) -> pb.Resource:
+        return await self._submit(
+            self.predictions._service.create_inference_endpoint, name, spec
+        )
+
+    async def get_artifact_store(self) -> pb.Resource:
+        return await self._get(self._catalog.get_artifact_store, "default")
+
+    async def get_ballista_cluster(self) -> pb.Resource:
+        return await self._get(self._catalog.get_ballista_cluster, "default")
+
+    async def get_prokrust_policy(self) -> pb.Resource:
+        return await self._get(self._catalog.get_prokrust_policy, "default")
+
+    async def get_table_snapshot(self, name: str) -> pb.Resource:
+        return await self._get(self._catalog.get_table_snapshot, name)
+
+    async def get_graph_snapshot(self, name: str) -> pb.Resource:
+        return await self._get(self._catalog.get_graph_snapshot, name)
+
+    async def get_snapshot_build(self, name: str) -> pb.Resource:
+        return await self._get(self._catalog.get_snapshot_build, name)
+
+    async def get_training_study(self, name: str) -> pb.Resource:
+        return await self._get(self.training._service.get_training_study, name)
+
+    async def get_inference_endpoint(self, name: str) -> pb.Resource:
+        return await self._get(self.predictions._service.get_inference_endpoint, name)
+
+    async def get_model(self, name: str) -> pb.Resource:
+        return await self._get(self.training._service.get_model, name)
+
+    async def list_table_snapshots(
+        self, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.ListResourcesResponse:
+        return await self._resource_page(
+            self._catalog.list_table_snapshots, page_size, page_token
+        )
+
+    async def list_graph_snapshots(
+        self, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.ListResourcesResponse:
+        return await self._resource_page(
+            self._catalog.list_graph_snapshots, page_size, page_token
+        )
+
+    async def list_snapshot_builds(
+        self, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.ListResourcesResponse:
+        return await self._resource_page(
+            self._catalog.list_snapshot_builds, page_size, page_token
+        )
+
+    async def list_training_studies(
+        self, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.ListResourcesResponse:
+        return await self._resource_page(
+            self.training._service.list_training_studies, page_size, page_token
+        )
+
+    async def list_inference_endpoints(
+        self, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.ListResourcesResponse:
+        return await self._resource_page(
+            self.predictions._service.list_inference_endpoints, page_size, page_token
+        )
+
+    async def list_graphs(
+        self, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.ListResourcesResponse:
+        return await self._resource_page(
+            self._catalog.list_graphs, page_size, page_token
+        )
+
+    async def list_prediction_queries(
+        self, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.ListResourcesResponse:
+        if len(page_token.encode()) > 2048:
+            raise ValueError("Query token exceeds 2048 bytes")
+        return await self._resource_page(
+            self._catalog.list_prediction_queries, page_size, page_token
+        )
+
+    async def list_snapshot_preparations(
+        self, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.ListResourcesResponse:
+        return await self._resource_page(
+            self._catalog.list_snapshot_preparations, page_size, page_token
+        )
+
+    async def list_models(
+        self, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.ListResourcesResponse:
+        return await self._resource_page(
+            self.training._service.list_models, page_size, page_token
+        )
+
+    async def list_snapshot_history(
+        self,
+        kind: str,
+        *,
+        parent_name: str = "",
+        orphaned_only: bool = False,
+        page_size: int = 0,
+        page_token: str = "",
+    ) -> pb.ListSnapshotHistoryResponse:
+        """Select a parent or orphaned snapshots. Zero page size gives counts only."""
+        if (
+            kind not in ("TableSnapshot", "GraphSnapshot")
+            or (orphaned_only and parent_name)
+            or (not orphaned_only and not parent_name.strip())
+        ):
+            raise ValueError(
+                "Expected a snapshot kind and either a parent name or orphaned-only history"
+            )
+        if (
+            not 0 <= page_size <= 100
+            or len(page_token.encode()) > 2048
+            or (not page_size and page_token)
+        ):
+            raise ValueError("Use 1..100 for pages or 0 without a token for counts")
+        request = pb.ListSnapshotHistoryRequest(
+            namespace=self._config.namespace,
+            snapshot_kind=kind,
+            parent_name=parent_name,
+            orphaned_only=orphaned_only,
+            page_size=page_size,
+            page_token=page_token,
+        )
+        page = await self._call(self._catalog.list_snapshot_history, request)
+        reads.check_page(
+            page_token, page.next_page_token, len(page.resources), page_size
+        )
+        if not page_size and page.next_page_token:
+            raise RuntimeError("Unexpected token on counts-only history")
+        reads.check_resources(self._config, page.resources)
+        return page
+
+    async def get_table_snapshot_profile(
+        self, resource: pb.Resource
+    ) -> pb.GetTableSnapshotProfileResponse:
+        """Read full-snapshot statistics. Use HasField to distinguish absent counts."""
+        request = pb.GetTableSnapshotProfileRequest(**self._config.identity(resource))
+        response = await self._call(self._catalog.get_table_snapshot_profile, request)
+        ref = response.snapshot_ref
+        if (
+            ref.namespace != request.namespace
+            or ref.kind != "TableSnapshot"
+            or ref.name != request.name
+            or ref.uid != request.uid
+            or response.scope != "FullSnapshot"
+            or not reads.valid_digest(response.manifest_digest)
+        ):
+            raise RuntimeError("Unexpected profile identity")
+        return response
+
+    async def get_table_snapshot_conversion_report(
+        self, resource: pb.Resource, manifest_digest: str, *, report_index: int = 0
+    ) -> pb.ConversionReportResponse:
+        """Use the published manifest or an explicit empty digest for a failed conversion."""
+        if manifest_digest != "" and not reads.valid_digest(manifest_digest):
+            raise ValueError("Expected a manifest digest or an empty string")
+        request = pb.GetConversionReportRequest(
+            **self._config.identity(resource),
+            manifest_digest=manifest_digest,
+            report_index=report_index,
+        )
+        response = await self._call(
+            self._catalog.get_table_snapshot_conversion_report, request
+        )
+        if (
+            response.manifest_digest != manifest_digest
+            or not reads.valid_digest(response.report_digest)
+            or response.total_reports <= report_index
+        ):
+            raise RuntimeError("Unexpected conversion report identity")
+        json_object(response.report_json.encode())
+        return response
+
+    async def preview_table_snapshot(
+        self,
+        resource: pb.Resource,
+        entry: PublishedFile,
+        *,
+        row_offset: int = 0,
+        row_limit: int = 5,
+        max_bytes: int = 0,
+    ) -> pb.PreviewArtifactResponse:
+        """Read typed rows from one listed snapshot file."""
+        if not reads.valid_digest(entry.manifest_digest) or not reads.valid_digest(
+            entry.file.digest
+        ):
+            raise ValueError("Expected manifest and file digests")
+        if not 0 <= row_limit <= 100 or not 0 <= max_bytes <= 1 << 20:
+            raise ValueError("Preview exceeds 100 rows or 1 MiB")
+        request = pb.PreviewArtifactRequest(
+            **self._config.identity(resource),
+            manifest_digest=entry.manifest_digest,
+            file_index=entry.file.index,
+            row_offset=row_offset,
+            row_limit=row_limit,
+            max_bytes=max_bytes,
+        )
+        response = await self._call(self._catalog.preview_table_snapshot, request)
+        if (
+            response.manifest_digest != request.manifest_digest
+            or response.file != entry.file
+        ):
+            raise RuntimeError("Preview identity mismatch")
+        if len(response.rows) > (row_limit or 100) or (
+            response.has_more
+            and (
+                not response.rows
+                or response.next_row_offset != row_offset + len(response.rows)
+            )
+        ):
+            raise RuntimeError("Unexpected preview offset")
+        return response
+
+    async def list_activities(
+        self,
+        *,
+        kinds: list[str] | None = None,
+        states: list[str] | None = None,
+        page_size: int = 0,
+        page_token: str = "",
+    ) -> pb.ListActivitiesResponse:
+        """Return one inventory page including unavailable roots."""
+        if kinds is not None and any(
+            kind not in reads.ACTIVITY_KINDS for kind in kinds
+        ):
+            raise ValueError("Unsupported activity kind")
+        request = pb.ListActivitiesRequest(
+            namespace=self._config.namespace,
+            kinds=kinds,
+            states=states,
+            **reads.activity_page(page_size, page_token),
+        )
+        return reads.check_nodes(
+            self._config,
+            request,
+            await self._call(self._catalog.list_activities, request),
+            roots=True,
+        )
+
+    async def get_activity(
+        self, root: pb.ActivityReference, *, page_size: int = 0, page_token: str = ""
+    ) -> pb.GetActivityResponse:
+        """Inspect related nodes, planned steps and edges for a pinned root."""
+        if not reads.valid_ref(self._config, root, reads.ACTIVITY_KINDS):
+            raise ValueError("Expected an exact activity root in this workspace")
+        request = pb.GetActivityRequest(
+            root_ref=root, **reads.activity_page(page_size, page_token)
+        )
+        return reads.check_nodes(
+            self._config,
+            request,
+            await self._call(self._catalog.get_activity, request),
+            root=request.root_ref,
+        )
+
+    async def get_activity_execution(
+        self,
+        owner: pb.ActivityReference,
+        *,
+        workflow: pb.ActivityReference | None = None,
+        page_size: int = 0,
+        page_token: str = "",
+    ) -> pb.GetActivityExecutionResponse:
+        """Pass the returned workflow_ref on later reads to pin one execution."""
+        if not reads.valid_ref(
+            self._config, owner, {"SnapshotBuild", "TrainingRun", "PredictionRun"}
+        ):
+            raise ValueError("Expected a pinned build or run in this workspace")
+        if workflow is not None and not reads.valid_ref(
+            self._config, workflow, {"Workflow"}
+        ):
+            raise ValueError("Expected a pinned workflow in this workspace")
+        request = pb.GetActivityExecutionRequest(
+            owner_ref=owner,
+            workflow_ref=workflow,
+            **reads.activity_page(page_size, page_token),
+        )
+        return reads.check_execution(
+            self._config,
+            request,
+            await self._call(self._catalog.get_activity_execution, request),
+        )
+
+    async def get_license_status(self, scope: LicenseScope) -> lic.LicenseStatus:
+        """Read one published license report. Keep snapshot_id for the workload listing."""
+        request = lic.GetLicenseStatusRequest(
+            **reads.license_target(self._config, scope)
+        )
+        response = await self._call(self._licensing.get_license_status, request)
+        return reads.check_report(request, response.status)
+
+    async def list_license_workloads(
+        self,
+        scope: LicenseScope,
+        *,
+        expected_snapshot_id: str = "",
+        page_size: int = 0,
+        page_token: str = "",
+    ) -> lic.ListLicenseWorkloadsResponse:
+        """Read one page with the same scope and expected snapshot throughout."""
+        if (
+            not 0 <= page_size <= 500
+            or len(page_token.encode()) > 2048
+            or len(expected_snapshot_id.encode()) > 128
+        ):
+            raise ValueError("License report request exceeds server limits")
+        request = lic.ListLicenseWorkloadsRequest(
+            **reads.license_target(self._config, scope),
+            expected_snapshot_id=expected_snapshot_id,
+            page_size=page_size,
+            page_token=page_token,
+        )
+        return reads.check_workloads(
+            request, await self._call(self._licensing.list_license_workloads, request)
+        )
+
+    async def get_license_activation(
+        self, scope: LicenseScope
+    ) -> lic.GetLicenseActivationResponse:
+        """Read installation activation status. Keep the DNS challenge out of logs."""
+        if scope is not LicenseScope.INSTALLATION:
+            raise ValueError("Activation status requires LicenseScope.INSTALLATION")
+        res = await self._call(
+            self._licensing.get_license_activation, lic.GetLicenseActivationRequest()
+        )
+        if not res.uid.strip() or not res.resource_version.strip():
+            raise RuntimeError("Missing activation identity")
+        return res
+
+    async def get_model_report(self, model: pb.Resource) -> pb.TrainingReportResponse:
+        """Read the producer's verified report using the Model UID."""
+        request = pb.GetArtifactRequest(**self._config.identity(model))
+        response = await self._call(self.training._service.get_model_report, request)
+        return reads.check_model_report(model, response)
+
+    async def get_training_diagnostics_summary(
+        self,
+        kind: str,
+        resource: pb.Resource,
+        *,
+        attempt_uid: str = "",
+        if_revision: int | None = None,
+        if_state_token: str = "",
+    ) -> pb.TrainingDiagnosticsSummaryResponse:
+        """Choose an attempt, or supply a revision and token for a known attempt."""
+        if (if_revision is not None) != bool(if_state_token):
+            raise ValueError("Supply the previous revision and state token together")
+        scope = reads.diagnostic_scope(
+            self._config, kind, resource, attempt_uid, required=if_revision is not None
+        )
+        request = pb.GetTrainingDiagnosticsSummaryRequest(
+            scope=scope, if_revision=if_revision, if_state_token=if_state_token
+        )
+        response = await self._call(
+            self.training._service.get_training_diagnostics_summary, request
+        )
+        return reads.check_summary(resource, request, response)
+
+    async def get_training_metric_series(
+        self,
+        kind: str,
+        resource: pb.Resource,
+        *,
+        attempt_uid: str,
+        metric_keys: list[str],
+        axis: str,
+        from_value: int | None = None,
+        to_value: int | None = None,
+        max_points: int = 0,
+        cursor: str = "",
+    ) -> pb.TrainingMetricSeriesResponse:
+        """Read one metric delta, preserving gaps, downsampling and resync."""
+        if (
+            isinstance(metric_keys, str)
+            or not 1 <= len(metric_keys) <= 8
+            or any(not key.strip() or len(key.encode()) > 128 for key in metric_keys)
+            or axis not in ("epoch", "step", "elapsed")
+            or (
+                from_value is not None
+                and to_value is not None
+                and from_value > to_value
+            )
+            or (max_points and not 4 <= max_points <= 2000)
+        ):
+            raise ValueError(
+                "Expected 1..8 metrics, an epoch, step or elapsed axis, ordered bounds and 4..2000 points or zero"
+            )
+        request = pb.GetTrainingMetricSeriesRequest(
+            scope=reads.diagnostic_scope(self._config, kind, resource, attempt_uid),
+            metric_keys=metric_keys,
+            axis=axis,
+            max_points=max_points,
+            cursor=cursor,
+            **{"from": from_value, "to": to_value},
+        )
+        response = await self._call(
+            self.training._service.get_training_metric_series, request
+        )
+        return reads.check_diagnostics(request, response)
+
+    async def get_training_diagnostic_events(
+        self,
+        kind: str,
+        resource: pb.Resource,
+        *,
+        attempt_uid: str,
+        limit: int = 0,
+        cursor: str = "",
+    ) -> pb.TrainingDiagnosticEventsResponse:
+        """Read the latest events or a delta after cursor."""
+        if not 0 <= limit <= 200:
+            raise ValueError("Event limit must be 0..200")
+        request = pb.GetTrainingDiagnosticEventsRequest(
+            scope=reads.diagnostic_scope(self._config, kind, resource, attempt_uid),
+            limit=limit,
+            cursor=cursor,
+        )
+        response = await self._call(
+            self.training._service.get_training_diagnostic_events, request
+        )
+        return reads.check_diagnostics(request, response)
+
+    async def export_training_diagnostics(
+        self, kind: str, resource: pb.Resource, *, attempt_uid: str, cursor: str = ""
+    ) -> pb.TrainingDiagnosticsExportResponse:
+        """Read a JSON Lines page. Discard partial output on resync or a changed revision."""
+        request = pb.ExportTrainingDiagnosticsRequest(
+            scope=reads.diagnostic_scope(self._config, kind, resource, attempt_uid),
+            cursor=cursor,
+        )
+        response = await self._call(
+            self.training._service.export_training_diagnostics, request
+        )
+        return reads.check_diagnostics(request, response)
+
 
 class Resources:
     def __init__(self, client: AsyncClient, get, listing):
@@ -847,20 +1335,18 @@ class Resources:
         return await self._client._get(self._get, name)
 
     async def list(self, *, page_size: int = 0) -> AsyncIterator[pb.Resource]:
-        request = pb.ListResourcesRequest(
-            namespace=self._config.namespace, page_size=page_size
-        )
+        token = ""
         seen = set()
         while True:
-            page = await self._client._call(self._list, request)
+            page = await self._client._resource_page(self._list, page_size, token)
+            if page.next_page_token in seen:
+                raise RuntimeError("Repeated page token")
             for item in page.resources:
                 yield item
             if not page.next_page_token:
                 return
-            if page.next_page_token in seen:
-                raise RuntimeError("Repeated page token")
-            request.page_token = page.next_page_token
-            seen.add(request.page_token)
+            token = page.next_page_token
+            seen.add(token)
 
 
 class Runs(Resources):
