@@ -3,9 +3,9 @@
 import json
 import os
 import time
-from pathlib import Path
 
 from prokrust import Client
+from prokrust import models as m
 
 
 def wait(created, get, deadline, conditions=()):
@@ -36,7 +36,6 @@ def wait(created, get, deadline, conditions=()):
 
 
 def prepare(client: Client):
-    specs = json.loads(Path(__file__).with_name("synthetic.json").read_text())
     deadline = time.monotonic() + 1800
     (provider,) = (
         p
@@ -55,7 +54,9 @@ def prepare(client: Client):
     (version,) = (s.schema_version for s in provider.selectors if s.default_for_new)
 
     connection = client.create_source_connection(
-        kind, "fixture", json.dumps(specs["fixture"]).encode()
+        kind,
+        "fixture",
+        m.SyntheticConnectionSpec(seed=42, partitions=2, rows_per_partition=64),
     )
     connection = wait(
         connection,
@@ -76,27 +77,105 @@ def prepare(client: Client):
             "Expected a selectable Synthetic source with the default schema"
         )
     client.inspect_connector_source(kind, connection, selector)
-    config = json.loads(selector.config_json)
-    if config.get("dataset") != "events":
-        raise RuntimeError("Expected the Synthetic events dataset")
-    for name in ("events", "reference"):
-        specs[name]["source"] = {
-            "connectionRef": {
-                "apiVersion": kind.api_version,
-                "kind": kind.kind,
-                "name": connection.name,
-            },
-            "selector": {"schemaVersion": version, "config": config},
-        }
-        wait(client.create_table(name, specs[name]), client.tables.get, deadline)
-    graph = client.create_graph("event-graph", specs["event-graph"])
+
+    source = m.TableSource(
+        connection_ref=m.TableSourceConnectionRef(
+            api_version=kind.api_version,
+            kind=kind.kind,
+            name=connection.name,
+        ),
+        selector=selector,
+    )
+    for name, table in tables(source).items():
+        wait(client.create_table(name, table), client.tables.get, deadline)
+
+    graph_spec = m.GraphSpec(
+        tables={
+            alias: m.GraphTable(table_ref=m.ResourceRef(name=alias))
+            for alias in ("events", "reference")
+        },
+        relations=[
+            m.GraphRelation(
+                name="events-reference",
+                source=m.GraphRelationSource(table="events", column="event_id"),
+                destination=m.GraphRelationDestination(
+                    table="reference", column="event_id"
+                ),
+                missing_destination=m.GraphRelationMissingDestination.ERROR,
+            )
+        ],
+    )
+    graph = client.create_graph("event-graph", graph_spec)
     wait(graph, client.get_graph, deadline)
-    query = client.create_prediction_query("predict-reading", specs["predict-reading"])
+    query_spec = m.PredictionQuerySpec(
+        graph_ref=m.ResourceRef(name=graph.name),
+        pql="PREDICT events.reading FOR EACH events.event_id",
+    )
+    query = client.create_prediction_query("predict-reading", query_spec)
     wait(query, client.get_prediction_query, deadline)
-    preview = client.preview_snapshot_preparation("event-data", specs["event-data"])
+
+    resources = m.ResourceRequirements(
+        requests={"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "512Mi"},
+        limits={"cpu": "1", "memory": "2Gi", "ephemeral-storage": "2Gi"},
+    )
+    spec = m.SnapshotPreparationSpec(
+        graph_ref=m.SnapshotPreparationGraphRef(name=graph.name),
+        coverage=m.SnapshotPreparationCoverage(complete_through="2026-02-01T00:00:00Z"),
+        tables={
+            alias: m.SnapshotPreparationTable(
+                snapshot_template=m.SnapshotPreparationTableSnapshotTemplate()
+            )
+            for alias in graph_spec.tables
+        },
+        execution=m.SnapshotPreparationExecution(
+            max_concurrent_table_builds=1,
+            table_resources=resources,
+            graph_resources=resources,
+        ),
+    )
+    preview = client.preview_snapshot_preparation("event-data", spec)
     print("Advisory preview:", dict(preview.status).get("aliasValidation"))
-    preparation = client.create_snapshot_preparation("event-data", specs["event-data"])
+    preparation = client.create_snapshot_preparation("event-data", spec)
     return wait(preparation, client.get_snapshot_preparation, deadline)
+
+
+def tables(source: m.TableSource) -> dict[str, m.TableSpec]:
+    primary = m.TableColumn(
+        name="event_id",
+        physical_type=m.TableColumnPhysicalType.UTF8,
+        semantic_type=m.TableColumnSemanticType.ID,
+        feature=False,
+    )
+    reading = m.TableColumn(
+        name="reading",
+        physical_type=m.TableColumnPhysicalType.FLOAT64,
+        semantic_type=m.TableColumnSemanticType.NUMERICAL,
+        feature=False,
+    )
+    day = m.TableColumn(
+        name="day",
+        physical_type=m.TableColumnPhysicalType.UTF8,
+        semantic_type=m.TableColumnSemanticType.CATEGORICAL,
+        feature=True,
+    )
+
+    def table(column: m.TableColumn, field: str) -> m.TableSpec:
+        return m.TableSpec(
+            source=source,
+            columns=[primary, column],
+            primary_key=primary.name,
+            feature_time_policy=m.TableFeatureTimePolicy.STATIC,
+            ingestion=m.TableIngestion(
+                columns=[
+                    m.TableIngestionColumn(
+                        name=column.name,
+                        source=m.TableIngestionColumnSource(name=field),
+                    )
+                ]
+            ),
+        )
+
+    return {"events": table(reading, "value"), "reference": table(day, "event_time")}
 
 
 if __name__ == "__main__":

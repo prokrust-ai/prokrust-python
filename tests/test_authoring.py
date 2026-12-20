@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 import pytest
+from sdk_helpers import example
 
 from examples.authoring import prepare, wait
 from prokrust import (
@@ -14,6 +15,7 @@ from prokrust import (
     ConnectionType,
     Resource,
     SourceSelector,
+    models,
 )
 
 TYPE = {"apiVersion": "sources.prokrust.ai/v1beta1", "kind": "SyntheticConnection"}
@@ -32,7 +34,7 @@ def discovery(payload):
 
 def test_synthetic_example(server):
     settings, calls, replies = server
-    specs = json.loads(Path("examples/synthetic.json").read_text())
+    specs = json.loads(Path(__file__).with_name("synthetic.json").read_text())
     providers = {
         "providers": [
             {
@@ -108,7 +110,10 @@ def test_synthetic_example(server):
 
 async def test_async_authoring_and_paging(server):
     settings, calls, replies = server
-    config = b'{ "n": 9007199254740993 }'
+    config = b'{"dataset":"events"}'
+    fixture = models.SyntheticConnectionSpec(
+        seed=42, partitions=2, rows_per_partition=64
+    )
     token = b"\x00\xff\x01"
     page = discovery(
         {
@@ -116,7 +121,7 @@ async def test_async_authoring_and_paging(server):
             "entries": [
                 {
                     "selectable": True,
-                    "selector": {"schemaVersion": "v7", "canonicalJson": b64(config)},
+                    "selector": {"schemaVersion": "v1", "canonicalJson": b64(config)},
                 }
             ],
         }
@@ -139,7 +144,7 @@ async def test_async_authoring_and_paging(server):
     ]
     replies.extend((200, response) for response in responses)
     async with AsyncClient(**settings, ksa_token=lambda: "test") as c:
-        await c.create_source_connection(KIND, "fixture", config)
+        await c.create_source_connection(KIND, "fixture", fixture)
         conn = await c.get_source_connection(KIND, "fixture")
         assert [
             item.uid async for item in c.list_source_connections(KIND, page_size=1)
@@ -149,23 +154,33 @@ async def test_async_authoring_and_paging(server):
         assert result.response_json == base64.b64decode(page["responseJson"])
         assert result.next_page_token == token
         selector = result.entries[0].selector
-        assert selector.config_json == config
+        assert selector.config == models.SyntheticSelector(dataset="events")
         await c.browse_connector_sources(KIND, conn, parent=selector, page_token=token)
         assert await c.inspect_connector_source(KIND, conn, selector) == config
-        await c.create_table("fixture", {})
-        await c.create_graph("fixture", {})
+        await c.create_table("fixture", example("Table"))
+        await c.create_graph("fixture", example("Graph"))
         await c.get_graph("fixture")
-        await c.create_prediction_query("fixture", {})
-        assert not (await c.preview_snapshot_preparation("fixture", {})).uid
-        assert (await c.create_snapshot_preparation("fixture", {})).uid
+        await c.create_prediction_query("fixture", example("PredictionQuery"))
+        assert not (
+            await c.preview_snapshot_preparation(
+                "fixture", example("SnapshotPreparation")
+            )
+        ).uid
+        assert (
+            await c.create_snapshot_preparation(
+                "fixture", example("SnapshotPreparation")
+            )
+        ).uid
     assert not replies
-    assert base64.b64decode(calls[0][2]["specJson"]) == config
+    assert json.loads(base64.b64decode(calls[0][2]["specJson"])) == fixture.model_dump(
+        exclude_unset=True
+    )
     assert calls[2][2]["pageSize"] == 1 and calls[3][2]["continueToken"] == "opaque+/=="
     assert calls[6][2]["pageToken"] == b64(token)
     assert (
         calls[6][2]["parent"]
         == calls[7][2]["selector"]
-        == {"configJson": b64(config), "schemaVersion": "v7"}
+        == {"configJson": b64(config), "schemaVersion": "v1"}
     )
 
 
@@ -177,7 +192,7 @@ def test_validation_before_credentials():
     ) as c:
         conn = Resource(**CONN)
         for bad in (b"[]", b"null", b'{"n":NaN}', b'{"key":"\xff"}', b" " * 262145):
-            with pytest.raises(ValueError):
+            with pytest.raises(TypeError):
                 c.create_source_connection(KIND, "fixture", bad)
         for bad_ref in [
             dict(CONN, namespace="other"),
@@ -188,7 +203,7 @@ def test_validation_before_credentials():
                 c.probe_source_connection(KIND, Resource(**bad_ref))
         with pytest.raises(ValueError):
             c.get_source_connection(ConnectionType(), "fixture")
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError):
             c.create_table("events", {"unsafe": 2**53})
         with pytest.raises(ValueError):
             list(c.list_source_connections(KIND, page_size=13))
@@ -222,9 +237,9 @@ def test_connection_and_preview_fail_closed(server):
         with pytest.raises(RuntimeError, match="identity"):
             c.get_source_connection(KIND, "fixture")
         with pytest.raises(RuntimeError, match="identity"):
-            c.create_graph("fixture", {})
+            c.create_graph("fixture", example("Graph"))
         with pytest.raises(RuntimeError, match="identity"):
-            c.preview_snapshot_preparation("fixture", {})
+            c.preview_snapshot_preparation("fixture", example("SnapshotPreparation"))
         with pytest.raises(ValueError):
             c.probe_source_connection(KIND, conn)
         with pytest.raises(ValueError):
@@ -232,7 +247,13 @@ def test_connection_and_preview_fail_closed(server):
         with pytest.raises(RuntimeError, match="Repeated"):
             c.browse_connector_sources(KIND, conn, page_token=b"same")
         with pytest.raises(ConnectError) as exc:
-            c.create_source_connection(KIND, "fixture", b"{}")
+            c.create_source_connection(
+                KIND,
+                "fixture",
+                models.SyntheticConnectionSpec(
+                    seed=0, partitions=1, rows_per_partition=0
+                ),
+            )
         assert exc.value.code == Code.PERMISSION_DENIED
     assert len(calls) == 9 and not replies
 

@@ -1,4 +1,5 @@
 import pytest
+from sdk_helpers import example
 
 from prokrust import AsyncClient, Client, Code, ConnectError, Resource, RunError
 
@@ -43,11 +44,11 @@ def test_workflow(server, tmp_path):
         c.get_snapshot_preparation("model")
         assert len(list(c.tables.list(page_size=1))) == 2
         assert list(c.training.list()) == []
-        run = c.training.create("model", {"seed": "42", "inputs": [1, True, None]})
+        run = c.training.create("model", example("TrainingRun"))
         ready = c.training.wait(run, timeout=3, interval=0.001)
         assert c.training.report(ready).report_json == "{}"
         assert list(c.predictions.list()) == []
-        scores = c.predictions.create("model", {"modelSource": {"name": "model"}})
+        scores = c.predictions.create("model", example("PredictionRun"))
         entry = next(c.predictions.files(c.predictions.wait(scores)))
         assert entry.file.size_bytes == 9007199254740993
         assert c.predictions.preview(scores, entry).total_rows == 128
@@ -75,7 +76,7 @@ async def test_async(server):
     )
     async with AsyncClient(**settings, ksa_token=lambda: "test") as client:
         assert [r.name async for r in client.tables.list()] == ["model"]
-        run = await client.training.create("model", {})
+        run = await client.training.create("model", example("TrainingRun"))
         assert (await client.training.wait(run)).uid == "uid-1"
         with pytest.raises(ConnectError) as err:
             await client.predictions.get("model")
@@ -104,7 +105,7 @@ def test_fail_closed(server):
         ]
     )
     with Client(**settings, ksa_token=lambda: "test") as client:
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError):
             client.predictions.create("model", {"nested": [2**53]})
         for _ in range(2):
             with pytest.raises(RunError):
@@ -118,6 +119,6 @@ def test_fail_closed(server):
         with pytest.raises(RuntimeError, match="UID"):
             client.training.report(run)
         with pytest.raises(ConnectError):
-            client.training.create("model", {})
+            client.training.create("model", example("TrainingRun"))
     assert len(calls) == 8 and not replies
     assert all(path != "/login" for path, _, _ in calls)

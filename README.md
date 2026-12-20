@@ -7,11 +7,11 @@ Read a workspace, submit training runs and preview batch predictions from Python
 In a virtual environment, install the stable release from [PyPI](https://pypi.org/project/prokrust/) and check the installed version.
 
 ```sh
-python -m pip install "prokrust==0.2.0"
+python -m pip install "prokrust==0.3.0"
 python -m pip show prokrust
 ```
 
-The examples below use the [v0.2.0 source tree](https://github.com/prokrust-ai/prokrust-python/tree/v0.2.0). Run the example commands from the repository root with the virtual environment active.
+**Breaking change in 0.3.0.** Both clients require typed models for resource specs, connectors, selectors and retry resources. Run the examples from the root of the [v0.3.0 source tree](https://github.com/prokrust-ai/prokrust-python/tree/v0.3.0) with the virtual environment active. For the older dictionary and byte inputs in 0.2.0, see the [v0.2.0 guide](https://github.com/prokrust-ai/prokrust-python/tree/v0.2.0).
 
 ## Read tables
 
@@ -34,6 +34,27 @@ with Client(**settings) as client:
 
 The SDK reloads the token on every call, including pagination and polling. You may instead pass a synchronous `ksa_token` callback returning just the token. Keep credentials out of notebooks and logs. Both clients use Connect JSON over HTTPS, disable redirects and have no browser or SSO flow. Supply `ca_cert` as PEM bytes to trust a private CA.
 
+## Build and read typed specs
+
+`Client` and `AsyncClient` take the same [Pydantic models](src/prokrust/models.py) for creates, full updates, previews and retry resources. Pass the concrete spec for the method. Raw specs, connector bytes and the wrong model type fail before submission. For example, with an existing `event-graph` and a fresh query name, create and read a query in one call.
+
+```python
+from prokrust import models as m
+
+spec = m.PredictionQuerySpec(
+    graph_ref=m.ResourceRef(name="event-graph"),
+    pql="PREDICT events.reading FOR EACH events.event_id",
+)
+with Client(**settings) as client:
+    created = client.create_prediction_query("reading-query", spec)
+    query = m.PredictionQuerySpec.from_resource(created)
+    print(query.graph_ref.name)
+```
+
+Use snake_case keywords. The SDK maps them to the wire field names and preserves explicit false, zero, empty containers and permitted nulls. Leave an optional field out to let the server default it. Constructor checks include required fields, unknown keys, enum values, scalar types, ranges, patterns, list and map lengths, and provider-specific choices. The API applies Kubernetes CEL rules, workspace policy and resource checks. Struct integers must be safe for exact transmission through a double.
+
+Responses remain protobuf resources. Use the matching `Spec.from_resource(resource)` to validate and decode a complete spec, including `m.ModelSpec` for read-only models. Decoding rejects missing required fields and unknown fields. Inspect the original resource if it uses a different schema.
+
 ## Prepare inputs from scratch
 
 The [Synthetic example](examples/authoring.py) creates a connection, tables, graph, prediction query and snapshot preparation. Use a disposable workspace with Synthetic enabled, artifact access and a ServiceAccount allowed to create and read these resources. Configure the three environment variables above. The example uses compute and storage and leaves all resources in place. Start with unused names.
@@ -44,25 +65,24 @@ python examples/authoring.py
 
 The example discovers the connection type and default selector, creates `fixture` and waits for `RuntimeReady`, `ArtifactAccessReady` and `AcceptingNewScans`. It probes the connection, browses and inspects the Events source, then creates `events`, `reference`, `event-graph` and `predict-reading`. It previews and creates the `event-data` snapshot preparation. Preview is advisory and has no UID. Each wait checks the created UID and current generation. The example stops polling after 30 minutes. On interruption inspect existing resources by name and UID before attempting another create.
 
-Both clients implement these operations. For other providers, use the connection form and selector schema from `list_connector_providers()` and check the provider's capabilities. Pass raw UTF-8 JSON bytes to `create_source_connection`. Use `get_source_connection` or iterate `list_source_connections` to read connections by registered type. Discovery requires that type and the current resource with its UID. `probe_source_connection` and `inspect_connector_source` return the original connector ProtoJSON bytes. `browse_connector_sources` returns entries with decoded selectors, opaque `next_page_token` bytes and the complete `response_json`.
+Both clients implement these operations. For other providers, use the connection form and selector schema from `list_connector_providers()` and check the provider's capabilities. Pass the discovered connection type and a matching spec such as `m.SyntheticConnectionSpec(seed=42, partitions=2, rows_per_partition=64)` to `create_source_connection(kind, name, spec)`. Both the API version and kind must match. Source selection uses `m.SourceSelector(schema_version="v1", config=m.SyntheticSelector(dataset=m.SyntheticSelectorDataset.EVENTS))` or a typed selector from browsing. Use the same selector in `m.TableSource`, `browse_connector_sources` and `inspect_connector_source`. This release of the models supports Synthetic, S3, GCS, BigQuery, Iceberg and Paimon. Use `get_source_connection` or iterate `list_source_connections` to read connections by registered type. Discovery requires that type and the current resource with its UID. `probe_source_connection` and `inspect_connector_source` return the original connector ProtoJSON bytes. `browse_connector_sources` returns entries with decoded selectors, opaque `next_page_token` bytes and the complete `response_json`.
 
 ## Train and preview
 
-Start with an existing prediction query and a successful snapshot preparation. Prepare two JSON files with the respective TrainingRun and PredictionRun `spec` objects. Set the prediction's model source to the training run named below. Use unused names for both runs.
+Use the prediction query and successful snapshot preparation from the Synthetic example. The [typed training and prediction builders](examples/training.py) set the model, split, resources and output format. Choose unused names for both runs. Submitting these jobs consumes workspace resources.
 
 ```python
-import json
-from pathlib import Path
+from examples.training import prediction, training
 
 with Client(**settings) as client:
-    training = json.loads(Path("training.json").read_text())
-    run = client.training.create("event-model", training)
+    spec = training("predict-reading", "event-data")
+    run = client.training.create("event-model", spec)
     ready = client.training.wait(run, timeout=1800)
     report = client.training.report(ready)
     print(report.evaluation_mode, report.report_digest)
 
-    prediction = json.loads(Path("prediction.json").read_text())
-    scores = client.predictions.create("event-scores", prediction)
+    output = prediction(ready.name, "event-data")
+    scores = client.predictions.create("event-scores", output)
     finished = client.predictions.wait(scores)
     entry = next(client.predictions.files(finished))
     preview = client.predictions.preview(finished, entry, row_limit=5)
@@ -122,7 +142,7 @@ with Client(**settings) as client:
     print(updated.resource_version)
 ```
 
-Keep the opaque version string unchanged. On a conflict, read again, verify the UID and reconsider the change. Pass an explicit `""` to clear a title. Omitting a title change leaves it untouched. `update_table`, `update_graph`, `update_prediction_query`, `update_inference_endpoint`, `update_ballista_cluster` and `update_prokrust_policy` replace the complete spec. Edit a copy from `google.protobuf.json_format.MessageToDict(current.spec)` and preserve every other field.
+Keep the opaque version string unchanged. On a conflict, read again, verify the UID and reconsider the change. Pass an explicit `""` to clear a title. Omitting a title change leaves it untouched. `update_table`, `update_graph`, `update_prediction_query`, `update_inference_endpoint`, `update_ballista_cluster` and `update_prokrust_policy` replace the complete spec. Read the complete typed spec, for example `spec = m.PredictionQuerySpec.from_resource(current)`, edit `spec.pql`, then call `client.update_prediction_query(current, spec)`. Keep all other fields intact.
 
 Use `cancel_training_run(run)` to request server cancellation. The same pattern covers training studies, prediction runs, both snapshot kinds and snapshot preparations. For `cancel_snapshot_build`, inspect `CancellationDisposition.Name(result.disposition)` to distinguish a requested cancellation from a terminal or committing build.
 
@@ -135,6 +155,8 @@ Calls never retry automatically. Preserve the same 8–64 character deletion req
 
 - `retry_snapshot("TableSnapshot", snapshot, request_id)` uses the snapshot UID and returns a SnapshotBuild. GraphSnapshot works too. Use 8–64 lowercase ASCII letters, digits or hyphens and preserve the ID, `resources` and `placement_template` for a replay.
 - `retry_snapshot_preparation(preparation, command_id=command_id, sequence=observed + 1, failed_build_refs=refs)` takes a stable 8–64 byte ID, observedCommandSequence plus one, and exact `BuildAttemptReference` objects copied from failed steps' lastBuildRef (name, UID and ordinal). Key optional `resource_overrides` by selected table alias or `$graph`. Replay only the identical command.
+
+Use `m.RetryResources(limits={"cpu": "2"})` for a limits-only retry. Both `resources` and each value in `resource_overrides` take this model. Use `m.ResourceRequirements(requests={"cpu": "250m"})` for regular workload specs.
 
 ## Inspect activities, snapshots and models
 
@@ -178,7 +200,9 @@ Select `prokrust.LicenseScope.NAMESPACE` or `prokrust.LicenseScope.INSTALLATION`
 
 In a fresh virtual environment, run `python -m pip install -e . -r requirements-dev.txt`, then `scripts/check.sh`. The scripts use Bash, curl, jq, tar and OpenSSL. Tests run against local TLS fixtures.
 
-[The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps all 121 supported RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code and blocking facade.
+[The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps all 121 supported RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code, models and blocking facade.
+
+Run `python scripts/generate_models.py` to rebuild Python declarations offline from [the schema bundle](scripts/models.json). CI checks for drift, type checks the builders and loads the wheel. To refresh the bundle, run `python scripts/extract_models.py` with Helm and the development requirements. The extractor verifies the SHA-256 digests of the public `prokrust-crds` chart 0.43.0 and six providers’ connection and selector schemas. Review connector cross-field rules in the generator when changing schema versions.
 
 ## Release channels
 
