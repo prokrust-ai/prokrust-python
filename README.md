@@ -4,14 +4,14 @@ Read a workspace, submit training runs and preview batch predictions from Python
 
 ## Install
 
-In a virtual environment, install the release candidate from [PyPI](https://pypi.org/project/prokrust/) and check the installed version.
+In a virtual environment, install the stable release from [PyPI](https://pypi.org/project/prokrust/) and check the installed version.
 
 ```sh
-python -m pip install "prokrust==0.1.0rc2"
+python -m pip install "prokrust==0.2.0"
 python -m pip show prokrust
 ```
 
-The Git tag `v0.1.0-rc.2` corresponds to `0.1.0rc2` on PyPI. To install from a checkout, run `python -m pip install .`.
+The examples below use the [v0.2.0 source tree](https://github.com/prokrust-ai/prokrust-python/tree/v0.2.0). Run the example commands from the repository root with the virtual environment active.
 
 ## Read tables
 
@@ -36,10 +36,9 @@ The SDK reloads the token on every call, including pagination and polling. You m
 
 ## Prepare inputs from scratch
 
-The [Synthetic example](examples/authoring.py) requires this checkout. The published RC2 predates these methods. Use a disposable workspace with Synthetic enabled, artifact access and a ServiceAccount allowed to create and read these resources. Configure the three environment variables above. The example uses compute and storage and leaves all resources in place. Start with unused names.
+The [Synthetic example](examples/authoring.py) creates a connection, tables, graph, prediction query and snapshot preparation. Use a disposable workspace with Synthetic enabled, artifact access and a ServiceAccount allowed to create and read these resources. Configure the three environment variables above. The example uses compute and storage and leaves all resources in place. Start with unused names.
 
 ```sh
-python -m pip install .
 python examples/authoring.py
 ```
 
@@ -88,7 +87,7 @@ Await single results and use `async for` on list and file iterators. Durations a
 
 ## Watch resources, read logs and verify files
 
-The [async stream example](examples/streams.py) uses this checkout. With the workspace variables above, set `PROKRUST_PREDICTION_RUN` to a successful run with retained logs and a published file up to 16 MiB. Run `python examples/streams.py` to inspect the initial snapshot, count up to ten recent log lines and verify the first file without printing its contents.
+The [async stream example](examples/streams.py) inspects one run. With the workspace variables above, set `PROKRUST_PREDICTION_RUN` to a successful run with retained logs and a published file up to 16 MiB. Run `python examples/streams.py` to inspect the initial snapshot, count up to ten recent log lines and verify the first file without printing its contents.
 
 Both clients accept a resource with a known UID or a name. Starting by name pins the UID from the initial snapshot. Here the blocking client reads one snapshot and the last ten lines of one target.
 
@@ -112,7 +111,7 @@ Pass the original resource and a `PublishedFile` from `list_table_snapshot_files
 
 ## Update, cancel and review deletion
 
-Use this checkout for lifecycle methods. Both clients take a current resource from a read or watch. For a kind without a read helper, copy the identity from the same Kubernetes object.
+Both clients take a current resource from a read or watch. To use an existing Kubernetes read, copy all four fields from the same object.
 
 ```python
 from prokrust import Resource
@@ -139,7 +138,7 @@ Calls never retry automatically. Preserve the same 8–64 character deletion req
 
 ## Inspect activities, snapshots and models
 
-Use this checkout and the same workspace settings. Run [the activity example](examples/activities.py) with `python examples/activities.py` for a read-only summary of one graph. Both clients support the following methods. `list_activities` accepts kind and display-state filters. Pass a root's exact `resource_ref` to `get_activity`. Planned steps and forbidden inventories can lack resource references. Check `incomplete` and `unavailable_reason`. For `get_activity_execution`, supply a SnapshotBuild, TrainingRun or PredictionRun reference and pin the returned `workflow_ref` on later requests. Activity pages allow up to 200 nodes.
+With the same workspace settings, run [the activity example](examples/activities.py) with `python examples/activities.py` for a read-only summary of one graph. Both clients support the following methods. `list_activities` accepts kind and display-state filters. Pass a root's exact `resource_ref` to `get_activity`. Planned steps and forbidden inventories can lack resource references. Check `incomplete` and `unavailable_reason`. For `get_activity_execution`, supply a SnapshotBuild, TrainingRun or PredictionRun reference and pin the returned `workflow_ref` on later requests. Activity pages allow up to 200 nodes.
 
 These top-level listing methods return one page. For example, `client.list_training_studies(page_size=25)` starts a listing. Pass `page_token=page.next_page_token` until empty, keeping filters fixed. Never merge pages across an expired cursor. Resource pages allow up to 500 entries, default 100.
 
