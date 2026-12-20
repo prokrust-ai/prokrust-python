@@ -10,6 +10,7 @@ import pyqwest
 from connectrpc.compat import google_protobuf_json_codec
 from connectrpc.errors import ConnectError
 
+from . import _lifecycle as life
 from ._authoring import (
     CONNECTION_LIMIT,
     SELECTOR_LIMIT,
@@ -22,7 +23,15 @@ from ._authoring import (
     json_object,
     source_page,
 )
-from ._common import Config, PublishedFile, create_request, positive, succeeded
+from ._common import (
+    Config,
+    PublishedFile,
+    create_request,
+    positive,
+    spec_object,
+    succeeded,
+)
+from ._lifecycle import DeletionReview
 from ._streams import Download, LogTarget, log_request, validate_event, watch_identity
 from .api.v1alpha1 import providers_connect, providers_pb2, service_connect
 from .api.v1alpha1 import service_pb2 as pb
@@ -43,6 +52,7 @@ class Client:
         ca_cert: bytes | None = None,
     ):
         self._config = Config(origin, namespace, ksa_token_file, ksa_token, timeout)
+        self._review_scope = object()
         self._transport = pyqwest.SyncHTTPTransport(
             follow_redirects=False,
             tls_include_system_certs=ca_cert is None,
@@ -572,6 +582,257 @@ class Client:
             self._stream_prediction.watch_inference_endpoint,
             watch_identity(self._config.namespace, resource),
             timeout,
+        )
+
+    def _update(self, method, resource: pb.Resource, spec: dict) -> pb.Resource:
+        request = pb.UpdateResourceRequest(
+            **life.versioned(self._config, resource), spec=spec_object(spec)
+        )
+        return life.checked(request, self._call(method, request))
+
+    def set_resource_title(
+        self, kind: str, resource: pb.Resource, title: str
+    ) -> pb.Resource:
+        """Set the title annotation. Pass an explicit empty string to clear it."""
+        life.check_title(kind, title)
+        request = pb.SetResourceTitleRequest(
+            **life.versioned(self._config, resource), kind=kind, title=title
+        )
+        return life.checked(
+            request, self._call(self._catalog.set_resource_title, request)
+        )
+
+    def _cancel(self, method, resource: pb.Resource) -> pb.Resource:
+        request = pb.CancelResourceRequest(**life.versioned(self._config, resource))
+        return life.checked(request, self._call(method, request))
+
+    def cancel_snapshot_build(
+        self, resource: pb.Resource
+    ) -> pb.CancelBuildResponse:
+        """Request cancellation once. Inspect disposition before following the build."""
+        request = pb.CancelResourceRequest(**life.versioned(self._config, resource))
+        result = self._call(self._catalog.cancel_snapshot_build, request)
+        life.checked(request, result.resource)
+        if result.disposition not in (
+            pb.CANCELLATION_DISPOSITION_REQUESTED,
+            pb.CANCELLATION_DISPOSITION_ALREADY_TERMINAL,
+            pb.CANCELLATION_DISPOSITION_TOO_LATE,
+        ):
+            raise RuntimeError("Missing or unknown build cancellation disposition")
+        return result
+
+    def retry_snapshot(
+        self,
+        kind: str,
+        resource: pb.Resource,
+        request_id: str,
+        *,
+        resources: dict | None = None,
+        placement_template: str | None = None,
+    ) -> pb.Resource:
+        """Start or recover one SnapshotBuild. Reuse the ID only for an identical intent."""
+        request = life.snapshot_request(
+            self._config, kind, resource, request_id, resources, placement_template
+        )
+        return life.checked_build(
+            request, self._call(self._catalog.retry_snapshot, request)
+        )
+
+    def retry_snapshot_preparation(
+        self,
+        resource: pb.Resource,
+        *,
+        command_id: str,
+        sequence: int,
+        failed_build_refs: list[pb.BuildAttemptReference],
+        resource_overrides: dict[str, dict] | None = None,
+    ) -> pb.Resource:
+        """Submit one explicit retry command for failed preparation steps."""
+        request = life.preparation_request(
+            self._config,
+            resource,
+            command_id,
+            sequence,
+            failed_build_refs,
+            resource_overrides,
+        )
+        return life.checked(
+            request, self._call(self._catalog.retry_snapshot_preparation, request)
+        )
+
+    def review_deletion(self, kind: str, resource: pb.Resource) -> DeletionReview:
+        """Fetch permission, dependency, retention and child information for this UID."""
+        if kind not in life.REVIEW_KINDS:
+            raise ValueError("Unsupported kind for deletion review")
+        request = pb.ReviewDeletionRequest(**self._config.identity(resource), kind=kind)
+        result = self._call(self._catalog.review_deletion, request)
+        life.checked(request, result.resource)
+        return DeletionReview(self._review_scope, kind, result)
+
+    def _remove(self, method, resource: pb.Resource) -> pb.DeleteResourceResponse:
+        request = pb.DeleteResourceRequest(**life.versioned(self._config, resource))
+        return life.deleted(request, self._call(method, request))
+
+    def delete_source_connection(
+        self, kind: ConnectionType, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        """Request deletion of the exact registered connection type and UID."""
+        check_type(kind)
+        request = providers_pb2.DeleteSourceConnectionRequest(
+            **life.versioned(self._config, resource), type=kind
+        )
+        return life.deleted(
+            request,
+            self._call(self._providers.delete_source_connection, request),
+            connection=True,
+        )
+
+    def delete_prediction_query_cascade(
+        self, review: DeletionReview, request_id: str
+    ) -> pb.DeleteResourceResponse:
+        """Explicitly request removal of the query and all reviewed children."""
+        if not isinstance(review, DeletionReview):
+            raise ValueError("A deletion review is required")
+        request = review._cascade(self._review_scope, "PredictionQuery", request_id)
+        return life.deleted(
+            request, self._call(self._catalog.delete_prediction_query, request)
+        )
+
+    def delete_training_study_with_children(
+        self, review: DeletionReview, request_id: str
+    ) -> pb.DeleteResourceResponse:
+        """Explicitly request removal of the study and all reviewed training runs."""
+        if not isinstance(review, DeletionReview):
+            raise ValueError("A deletion review is required")
+        request = review._cascade(self._review_scope, "TrainingStudy", request_id)
+        return life.deleted(
+            request,
+            self._call(self.training._service.delete_training_study, request),
+        )
+
+    def update_table(self, resource: pb.Resource, spec: dict) -> pb.Resource:
+        return self._update(self._catalog.update_table, resource, spec)
+
+    def update_graph(self, resource: pb.Resource, spec: dict) -> pb.Resource:
+        return self._update(self._catalog.update_graph, resource, spec)
+
+    def update_prediction_query(
+        self, resource: pb.Resource, spec: dict
+    ) -> pb.Resource:
+        return self._update(self._catalog.update_prediction_query, resource, spec)
+
+    def update_ballista_cluster(
+        self, resource: pb.Resource, spec: dict
+    ) -> pb.Resource:
+        return self._update(self._catalog.update_ballista_cluster, resource, spec)
+
+    def update_prokrust_policy(
+        self, resource: pb.Resource, spec: dict
+    ) -> pb.Resource:
+        return self._update(self._catalog.update_prokrust_policy, resource, spec)
+
+    def update_inference_endpoint(
+        self, resource: pb.Resource, spec: dict
+    ) -> pb.Resource:
+        return self._update(
+            self.predictions._service.update_inference_endpoint, resource, spec
+        )
+
+    def cancel_table_snapshot(self, resource: pb.Resource) -> pb.Resource:
+        return self._cancel(self._catalog.cancel_table_snapshot, resource)
+
+    def cancel_graph_snapshot(self, resource: pb.Resource) -> pb.Resource:
+        return self._cancel(self._catalog.cancel_graph_snapshot, resource)
+
+    def cancel_snapshot_preparation(self, resource: pb.Resource) -> pb.Resource:
+        return self._cancel(self._catalog.cancel_snapshot_preparation, resource)
+
+    def cancel_training_run(self, resource: pb.Resource) -> pb.Resource:
+        return self._cancel(self.training._service.cancel_training_run, resource)
+
+    def cancel_training_study(self, resource: pb.Resource) -> pb.Resource:
+        return self._cancel(
+            self.training._service.cancel_training_study, resource
+        )
+
+    def cancel_prediction_run(self, resource: pb.Resource) -> pb.Resource:
+        return self._cancel(
+            self.predictions._service.cancel_prediction_run, resource
+        )
+
+    def delete_table(self, resource: pb.Resource) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_table, resource)
+
+    def delete_graph(self, resource: pb.Resource) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_graph, resource)
+
+    def delete_table_snapshot(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_table_snapshot, resource)
+
+    def delete_graph_snapshot(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_graph_snapshot, resource)
+
+    def delete_snapshot_build(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_snapshot_build, resource)
+
+    def delete_snapshot_preparation(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_snapshot_preparation, resource)
+
+    def delete_prediction_query(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_prediction_query, resource)
+
+    def delete_ballista_cluster(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_ballista_cluster, resource)
+
+    def delete_prokrust_policy(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_prokrust_policy, resource)
+
+    def delete_artifact_store(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(self._catalog.delete_artifact_store, resource)
+
+    def delete_training_run(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(self.training._service.delete_training_run, resource)
+
+    def delete_training_study(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(
+            self.training._service.delete_training_study, resource
+        )
+
+    def delete_model(self, resource: pb.Resource) -> pb.DeleteResourceResponse:
+        return self._remove(self.training._service.delete_model, resource)
+
+    def delete_prediction_run(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(
+            self.predictions._service.delete_prediction_run, resource
+        )
+
+    def delete_inference_endpoint(
+        self, resource: pb.Resource
+    ) -> pb.DeleteResourceResponse:
+        return self._remove(
+            self.predictions._service.delete_inference_endpoint, resource
         )
 
 

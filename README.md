@@ -110,11 +110,38 @@ Iteration opens the stream with a fresh KSA token. Each stream allows up to 900 
 
 Pass the original resource and a `PublishedFile` from `list_table_snapshot_files` or `predictions.files` to `download_table_snapshot_file` or `download_prediction_run_file` respectively. Downloads buffer one file for up to 300 seconds. Both require matching manifest and file metadata, contiguous chunks no larger than 64 KiB, the declared size, SHA-256 and a clean end before returning bytes. Errors never return partial data.
 
+## Update, cancel and review deletion
+
+Use this checkout for lifecycle methods. Both clients take a current resource from a read or watch. For a kind without a read helper, copy the identity from the same Kubernetes object.
+
+```python
+from prokrust import Resource
+
+target = Resource(namespace=settings["namespace"], name=name, uid=uid, resource_version=version)
+with Client(**settings) as client:
+    updated = client.set_resource_title("Model", target, "Forecast baseline")
+    print(updated.resource_version)
+```
+
+Keep the opaque version string unchanged. On a conflict, read again, verify the UID and reconsider the change. Pass an explicit `""` to clear a title. Omitting a title change leaves it untouched. `update_table`, `update_graph`, `update_prediction_query`, `update_inference_endpoint`, `update_ballista_cluster` and `update_prokrust_policy` replace the complete spec. Edit a copy from `google.protobuf.json_format.MessageToDict(current.spec)` and preserve every other field.
+
+Use `cancel_training_run(run)` to request server cancellation. The same pattern covers training studies, prediction runs, both snapshot kinds and snapshot preparations. For `cancel_snapshot_build`, inspect `CancellationDisposition.Name(result.disposition)` to distinguish a requested cancellation from a terminal or committing build.
+
+Set `PROKRUST_QUERY` to an existing name and run [the read-only example](examples/lifecycle.py) with `python examples/lifecycle.py`. `review_deletion("PredictionQuery", query)` resolves a name and UID to a fresh version. Inspect the decision, finalizers, retention, blockers and every child in `review.details` before deciding.
+
+- Ordinary `delete_training_study` preserves child runs. `delete_prediction_query` requires no dependants. `delete_source_connection` takes the registered connection type and the versioned connection. Acceptance can precede finalizer cleanup. Web API v0.41.0 blocks BallistaCluster and InferenceEndpoint deletion pending drain support.
+- Only `delete_training_study_with_children(review, request_id)` and `delete_prediction_query_cascade(review, request_id)` request child removal. Use the unchanged review on the same client. They require known permissions, explicit nested approval and the full inventory of 1–16 study runs or 1–512 query children. Query cascade permission is independent of ordinary `allowed`. A changed inventory requires another review.
+
+Calls never retry automatically. Preserve the same 8–64 character deletion request ID and review when recovering an uncertain outcome. For a new intent choose a fresh ID.
+
+- `retry_snapshot("TableSnapshot", snapshot, request_id)` uses the snapshot UID and returns a SnapshotBuild. GraphSnapshot works too. Use 8–64 lowercase ASCII letters, digits or hyphens and preserve the ID, `resources` and `placement_template` for a replay.
+- `retry_snapshot_preparation(preparation, command_id=command_id, sequence=observed + 1, failed_build_refs=refs)` takes a stable 8–64 byte ID, observedCommandSequence plus one, and exact `BuildAttemptReference` objects copied from failed steps' lastBuildRef (name, UID and ordinal). Key optional `resource_overrides` by selected table alias or `$graph`. Replay only the identical command.
+
 ## Development
 
 In a fresh virtual environment, run `python -m pip install -e . -r requirements-dev.txt`, then `scripts/check.sh`. The scripts use Bash, curl, jq, tar and OpenSSL. Tests run against local TLS fixtures.
 
-[The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps 47 RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code and blocking facade.
+[The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps 80 RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code and blocking facade.
 
 ## Release channels
 
