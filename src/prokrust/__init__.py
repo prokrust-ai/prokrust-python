@@ -6,17 +6,26 @@ from connectrpc.errors import ConnectError
 from ._async import AsyncClient
 from ._authoring import SourceEntry, SourcePage
 from ._common import PublishedFile, RunError
+from ._lifecycle import DeletionReview
 from ._streams import LogTarget
 from ._sync import Client
 from .api.v1alpha1.providers_pb2 import ConnectionType, SourceSelector
-from .api.v1alpha1.service_pb2 import Resource, WatchEventType
+from .api.v1alpha1.service_pb2 import (
+    BuildAttemptReference,
+    CancellationDisposition,
+    Resource,
+    WatchEventType,
+)
 
 __all__ = [
     "AsyncClient",
+    "BuildAttemptReference",
+    "CancellationDisposition",
     "Client",
     "Code",
     "ConnectError",
     "ConnectionType",
+    "DeletionReview",
     "LogTarget",
     "PublishedFile",
     "Resource",

@@ -48,12 +48,16 @@ def check_value(value: object) -> None:
 
 
 def create_request(namespace: str, name: str, spec: dict) -> CreateResourceRequest:
+    return CreateResourceRequest(namespace=namespace, name=name, spec=spec_object(spec))
+
+
+def spec_object(spec: dict) -> Struct:
     if not isinstance(spec, dict):
         raise TypeError("Expected a JSON object for spec")
     check_value(spec)
     data = Struct()
     data.update(spec)
-    return CreateResourceRequest(namespace=namespace, name=name, spec=data)
+    return data
 
 
 def succeeded(current: Resource, identity: dict[str, str]) -> bool:
