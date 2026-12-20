@@ -137,11 +137,49 @@ Calls never retry automatically. Preserve the same 8–64 character deletion req
 - `retry_snapshot("TableSnapshot", snapshot, request_id)` uses the snapshot UID and returns a SnapshotBuild. GraphSnapshot works too. Use 8–64 lowercase ASCII letters, digits or hyphens and preserve the ID, `resources` and `placement_template` for a replay.
 - `retry_snapshot_preparation(preparation, command_id=command_id, sequence=observed + 1, failed_build_refs=refs)` takes a stable 8–64 byte ID, observedCommandSequence plus one, and exact `BuildAttemptReference` objects copied from failed steps' lastBuildRef (name, UID and ordinal). Key optional `resource_overrides` by selected table alias or `$graph`. Replay only the identical command.
 
+## Inspect activities, snapshots and models
+
+Use this checkout and the same workspace settings. Run [the activity example](examples/activities.py) with `python examples/activities.py` for a read-only summary of one graph. Both clients support the following methods. `list_activities` accepts kind and display-state filters. Pass a root's exact `resource_ref` to `get_activity`. Planned steps and forbidden inventories can lack resource references. Check `incomplete` and `unavailable_reason`. For `get_activity_execution`, supply a SnapshotBuild, TrainingRun or PredictionRun reference and pin the returned `workflow_ref` on later requests. Activity pages allow up to 200 nodes.
+
+These top-level listing methods return one page. For example, `client.list_training_studies(page_size=25)` starts a listing. Pass `page_token=page.next_page_token` until empty, keeping filters fixed. Never merge pages across an expired cursor. Resource pages allow up to 500 entries, default 100.
+
+| Resources | Operations |
+| --- | --- |
+| TableSnapshot, GraphSnapshot, SnapshotBuild, TrainingStudy, InferenceEndpoint | Create, get and list. Pass the name and complete spec to create. |
+| Model | `list_models`, `get_model` and `get_model_report`. The report identifies its producing training run. |
+| Graph, PredictionQuery, SnapshotPreparation | `list_graphs`, `list_prediction_queries`, `list_snapshot_preparations` |
+| ArtifactStore, BallistaCluster, ProkrustPolicy | Get and create use the fixed name `default`. For example, `get_artifact_store()` and `create_artifact_store(spec)`. |
+
+Use `list_snapshot_history("TableSnapshot", parent_name="events")` for counts, or set `page_size` to 1–100 for rows. GraphSnapshot also works. Use `orphaned_only=True` without a parent to find orphaned snapshots.
+
+`get_table_snapshot_profile` reads full publication statistics. Use `profile.HasField("row_count")` to distinguish missing counts from zero. Pass an entry from `list_table_snapshot_files` to `preview_table_snapshot(snapshot, entry, row_limit=5)` and continue with `next_row_offset` while `has_more`. For `get_table_snapshot_conversion_report` use the manifest digest and zero-based report index. An empty digest explicitly selects failed conversion reports. Check `truncated` before interpreting display arrays.
+
+## Read training diagnostics
+
+```python
+with Client(**settings) as client:
+    run = client.training.get("train-values")
+    summary = client.get_training_diagnostics_summary("TrainingRun", run)
+    if summary.attempt_uid and summary.availability == "Live":
+        events = client.get_training_diagnostic_events(
+            "TrainingRun", run, attempt_uid=summary.attempt_uid, limit=20
+        )
+        print(len(events.events), events.resync)
+```
+
+Model diagnostics use the Model UID. For conditional refreshes pass the exact attempt with `if_revision` and `if_state_token` from the previous summary. Reuse the previous full summary on `not_modified`. `get_training_metric_series` takes 1–8 descriptor keys, an epoch, step or elapsed axis and optional inclusive `from_value` and `to_value` bounds. Preserve gaps and downsampling information.
+
+Cursors are bound to the credential, target, attempt and query. Continue with `cursor` while `has_more`. Events and metrics can retain a cursor for later polling. A rotated token can cause `resync`. Discard cached history and start from a fresh summary. For `export_training_diagnostics`, collect JSON Lines pages from one revision only and discard partial output on resync or a revision change.
+
+## License reports
+
+Select `prokrust.LicenseScope.NAMESPACE` or `prokrust.LicenseScope.INSTALLATION` explicitly. Only namespace scope sends the workspace namespace. Pass the `snapshot_id` from `get_license_status` to `list_license_workloads(scope, expected_snapshot_id=status.snapshot_id, page_token=token)` on every page. On `ABORTED` refresh status and restart. Inspect `stale` and `collection_success` before interpreting usage. `get_license_activation` is a read-only administrator request requiring installation scope. Keep DNS challenge values out of logs.
+
 ## Development
 
 In a fresh virtual environment, run `python -m pip install -e . -r requirements-dev.txt`, then `scripts/check.sh`. The scripts use Bash, curl, jq, tar and OpenSSL. Tests run against local TLS fixtures.
 
-[The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps 80 RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code and blocking facade.
+[The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps all 121 supported RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code and blocking facade.
 
 ## Release channels
 
