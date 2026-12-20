@@ -13,6 +13,7 @@ INPUT = Path(__file__).with_name("models.json")
 HEADER = '''"""Typed Prokrust resource specs and connector selectors."""
 # Generated from scripts/models.json by scripts/generate_models.py. Do not edit.
 
+import re
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
@@ -25,8 +26,6 @@ from ._model import ControlModel, Spec
 # checks (including workspace-specific policy) remain authoritative on the server.
 RULES = {
     "BigQueryConnectionSpec": """
-        if len(self.datasets) != len(set(self.datasets)):
-            raise ValueError("Duplicate dataset")
         if (self.auth_mode == "federation") != (self.federation_audience is not None):
             raise ValueError("Only federation requires an audience")
 """,
@@ -38,7 +37,38 @@ RULES = {
         if self.table is not None and self.namespace is None:
             raise ValueError("A table requires a namespace")
 """,
+    "GitHubConnectionSpec": """
+        if self.host not in (None, "github.com") and self.credentials_secret_ref is None:
+            raise ValueError("A custom GitHub host requires a secret reference")
+        if len({file.path for file in self.files}) != len(self.files):
+            raise ValueError("Duplicate GitHub file path")
+""",
+    "RedshiftConnectionSpec": """
+        if (self.auth_mode == "secretsManager") != (self.secret_arn is not None):
+            raise ValueError("Only secretsManager requires a secret ARN")
+        if self.secret_arn is not None:
+            _, partition, _, _, account, _ = self.role_arn.split(":", 5)
+            if not self.secret_arn.startswith(f"arn:{partition}:secretsmanager:{self.region}:{account}:secret:"):
+                raise ValueError("Secret must match the role account, partition and target region")
+""",
 }
+
+for prefix in ("Adls", "Databricks", "Snowflake"):
+    RULES[prefix + "ConnectionSpec"] = """
+        if (self.auth_mode == "federation") != (self.credentials_secret_ref is None):
+            raise ValueError("Omit the secret reference for federation and supply it for other modes")
+"""
+for prefix in ("Databricks", "Postgres", "Redshift", "Snowflake"):
+    RULES[prefix + "Selector"] = RULES["BigQuerySelector"]
+for prefix in ("Postgres", "Redshift"):
+    name = prefix + "ConnectionSpec"
+    RULES[name] = (
+        RULES.get(name, "")
+        + """
+        if any(schema.startswith("pg_") or schema == "information_schema" for schema in self.schemas):
+            raise ValueError("System schemas are unavailable")
+"""
+    )
 for prefix, path in (("Iceberg", "metadata_path"), ("Paimon", "warehouse_path")):
     RULES[prefix + "ConnectionSpec"] = f"""
         if (self.{path} is None) == (self.catalog is None):
@@ -60,7 +90,7 @@ for prefix in ("GCS", "BigQuery"):
 """
     )
 
-# S3 and GCS selector JSON has the same shape. Use the actual connection kind
+# Multiple providers share selector shapes. Use the actual connection kind
 # to decode a returned table instead of guessing from a union's member order.
 TABLE_VALIDATION = """
     @model_validator(mode="before")
@@ -89,6 +119,8 @@ TABLE_VALIDATION = """
 
 
 def snake(name):
+    if name == "oauthM2M":
+        return "oauth_m2m"
     name = re.sub("([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
     name = re.sub("([a-z0-9])([A-Z])", r"\1_\2", name)
     return re.sub("[^A-Za-z0-9_]+", "_", name).lower()
@@ -202,8 +234,20 @@ class Generator:
             return
         lines = [f"class {name}({base}):"]
         nullable = []
+        rules = RULES.get(name, "")
+        if name == "DatabricksConnectionSpec":
+            principal = next(
+                option["properties"]["principal"]["pattern"]
+                for option in schema["oneOf"]
+                if "principal" in option["properties"]
+            )
+            rules += f"""
+        if self.auth_mode != "token" and not re.fullmatch({principal!r}, self.principal):
+            raise ValueError("Federation and OAuth require a service principal application UUID")
+"""
         for key, field in schema["properties"].items():
-            attr = snake(key)
+            # BaseModel.schema is a Pydantic method. Keep the exact wire alias.
+            attr = "schema_" if key == "schema" else snake(key)
             typ = (
                 "SourceSelector"
                 if (name, key) == ("TableSource", "selector")
@@ -218,12 +262,17 @@ class Generator:
             if key != attr:
                 default = f"= Field({'' if required else 'default=None,'} validation_alias={key!r},serialization_alias={key!r})"
             lines.append(f"    {attr}: {typ}{default}")
+            if field.get("uniqueItems"):
+                rules += f"""
+        if self.{attr} is not None and len(self.{attr}) != len(set(self.{attr})):
+            raise ValueError("Duplicate item in {attr}")
+"""
         if nullable:
             lines.append(f"    _nullable=frozenset({nullable!r})")
-        if name in RULES:
+        if rules:
             lines.append(
                 '    @model_validator(mode="after")\n    def _validate_options(self)->Self:'
-                + RULES[name]
+                + rules
                 + "        return self"
             )
         if name == "TableSource":

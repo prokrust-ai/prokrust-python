@@ -7,11 +7,11 @@ Read a workspace, submit training runs and preview batch predictions from Python
 In a virtual environment, install the stable release from [PyPI](https://pypi.org/project/prokrust/) and check the installed version.
 
 ```sh
-python -m pip install "prokrust==0.3.0"
+python -m pip install "prokrust==0.4.0"
 python -m pip show prokrust
 ```
 
-**Breaking change in 0.3.0.** Both clients require typed models for resource specs, connectors, selectors and retry resources. Run the examples from the root of the [v0.3.0 source tree](https://github.com/prokrust-ai/prokrust-python/tree/v0.3.0) with the virtual environment active. For the older dictionary and byte inputs in 0.2.0, see the [v0.2.0 guide](https://github.com/prokrust-ai/prokrust-python/tree/v0.2.0).
+Version 0.4.0 adds typed connections and selectors for GitHub, Azure Data Lake Storage Gen2, Databricks, PostgreSQL, Amazon Redshift and Snowflake. Both clients have required typed specs since 0.3.0. Run examples from the [v0.4.0 source tree](https://github.com/prokrust-ai/prokrust-python/tree/v0.4.0) with the virtual environment active. For the older dictionary and byte inputs, see the [v0.2.0 guide](https://github.com/prokrust-ai/prokrust-python/tree/v0.2.0).
 
 ## Read tables
 
@@ -55,6 +55,57 @@ Use snake_case keywords. The SDK maps them to the wire field names and preserves
 
 Responses remain protobuf resources. Use the matching `Spec.from_resource(resource)` to validate and decode a complete spec, including `m.ModelSpec` for read-only models. Decoding rejects missing required fields and unknown fields. Inspect the original resource if it uses a different schema.
 
+## Choose a connector
+
+Use `client.list_connector_providers()` to check which providers your installation supports. Both the API version and kind must match the registered connection. Both clients accept these models from `prokrust.models`.
+
+| Provider | Connection spec | Selector configuration |
+| --- | --- | --- |
+| GitHub 1.1.1 | `GitHubConnectionSpec` | `GitHubSelector` |
+| Azure Data Lake Storage Gen2 1.0.0 | `AdlsConnectionSpec` | `AdlsSelector` |
+| Databricks SQL 1.0.0 | `DatabricksConnectionSpec` | `DatabricksSelector` |
+| PostgreSQL 1.0.0 | `PostgresConnectionSpec` | `PostgresSelector` |
+| Amazon Redshift 1.0.0 | `RedshiftConnectionSpec` | `RedshiftSelector` |
+| Snowflake 1.0.0 | `SnowflakeConnectionSpec` | `SnowflakeSelector` |
+| Amazon S3 | `S3ConnectionSpec` | `S3Selector` |
+| Google Cloud Storage | `GCSConnectionSpec` | `GCSSelector` |
+| BigQuery | `BigQueryConnectionSpec` | `BigQuerySelector` |
+| Apache Iceberg | `IcebergConnectionSpec` | `IcebergSelector` |
+| Apache Paimon | `PaimonConnectionSpec` | `PaimonSelector` |
+| Synthetic | `SyntheticConnectionSpec` | `SyntheticSelector` |
+
+For Databricks, PostgreSQL, Redshift and Snowflake, use `schema_` in Python. It maps to `schema` on the wire. For example, `m.PostgresSelector(kind=m.PostgresSelectorKind.TABLE, schema_="retail", table="invoices")` selects one table. To browse a schema, choose `SCHEMA` and omit `table`.
+
+## Connect a public GitHub file
+
+Use the settings above and a workspace with the [GitHub provider](https://github.com/prokrust-ai/connector-github/tree/v1.1.1) installed. This example creates a connection with one file from the [UCI Retail manifest](https://github.com/prokrust-ai/datasets/blob/e78434217f72860a6c3c2ba698de0693d5b42c9a/uci-retail/v1/manifest.json). Run once with an unused name. It leaves the connection in your workspace.
+
+```python
+from prokrust import Client, ConnectionType, models as m
+
+kind = ConnectionType(api_version="sources.prokrust.ai/v1beta1", kind="GitHubConnection")
+customers = m.GitHubConnectionFile(
+    path="uci-retail/v1/customers.parquet",
+    sha256="67b73d2605c5737b04d4c9a78683004bfecd404265f89ac00ad5f82392a45201",
+    bytes=68691,
+)
+spec = m.GitHubConnectionSpec(
+    repository="prokrust-ai/datasets",
+    commit="e78434217f72860a6c3c2ba698de0693d5b42c9a",
+    files=[customers],
+)
+selector = m.SourceSelector(
+    schema_version="v1", config=m.GitHubSelector(path=customers.path)
+)
+with Client(**settings) as client:
+    connection = client.create_source_connection(kind, "retail-customers", spec)
+    print(connection.name, connection.uid)
+```
+
+Keep repository credentials in a workspace Secret. For a private repository, pass `credentials_secret_ref=m.SecretRef(name="github-reader")`. A custom `host` also requires a Secret. The public example uses the default host `github.com`.
+
+Use `get_source_connection` or iterate `list_source_connections` to read existing connections. Once the runtime is ready, pass the current connection and its selector to `client.inspect_connector_source(kind, connection, selector)`. Use the same selector in `m.TableSource`. The probe and inspection calls return connector ProtoJSON bytes. Browsing returns typed selectors, opaque `next_page_token` bytes and the complete `response_json`.
+
 ## Prepare inputs from scratch
 
 The [Synthetic example](examples/authoring.py) creates a connection, tables, graph, prediction query and snapshot preparation. Use a disposable workspace with Synthetic enabled, artifact access and a ServiceAccount allowed to create and read these resources. Configure the three environment variables above. The example uses compute and storage and leaves all resources in place. Start with unused names.
@@ -64,8 +115,6 @@ python examples/authoring.py
 ```
 
 The example discovers the connection type and default selector, creates `fixture` and waits for `RuntimeReady`, `ArtifactAccessReady` and `AcceptingNewScans`. It probes the connection, browses and inspects the Events source, then creates `events`, `reference`, `event-graph` and `predict-reading`. It previews and creates the `event-data` snapshot preparation. Preview is advisory and has no UID. Each wait checks the created UID and current generation. The example stops polling after 30 minutes. On interruption inspect existing resources by name and UID before attempting another create.
-
-Both clients implement these operations. For other providers, use the connection form and selector schema from `list_connector_providers()` and check the provider's capabilities. Pass the discovered connection type and a matching spec such as `m.SyntheticConnectionSpec(seed=42, partitions=2, rows_per_partition=64)` to `create_source_connection(kind, name, spec)`. Both the API version and kind must match. Source selection uses `m.SourceSelector(schema_version="v1", config=m.SyntheticSelector(dataset=m.SyntheticSelectorDataset.EVENTS))` or a typed selector from browsing. Use the same selector in `m.TableSource`, `browse_connector_sources` and `inspect_connector_source`. This release of the models supports Synthetic, S3, GCS, BigQuery, Iceberg and Paimon. Use `get_source_connection` or iterate `list_source_connections` to read connections by registered type. Discovery requires that type and the current resource with its UID. `probe_source_connection` and `inspect_connector_source` return the original connector ProtoJSON bytes. `browse_connector_sources` returns entries with decoded selectors, opaque `next_page_token` bytes and the complete `response_json`.
 
 ## Train and preview
 
@@ -202,7 +251,7 @@ In a fresh virtual environment, run `python -m pip install -e . -r requirements-
 
 [The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps all 121 supported RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code, models and blocking facade.
 
-Run `python scripts/generate_models.py` to rebuild Python declarations offline from [the schema bundle](scripts/models.json). CI checks for drift, type checks the builders and loads the wheel. To refresh the bundle, run `python scripts/extract_models.py` with Helm and the development requirements. The extractor verifies the SHA-256 digests of the public `prokrust-crds` chart 0.43.0 and six providers’ connection and selector schemas. Review connector cross-field rules in the generator when changing schema versions.
+Run `python scripts/generate_models.py` to rebuild Python declarations offline from [the schema bundle](scripts/models.json). CI checks for drift, type checks the builders and loads the wheel. To refresh the bundle, run `python scripts/extract_models.py` with Helm and the development requirements. The extractor verifies the SHA-256 digests of the public `prokrust-crds` chart 0.43.0 and the connection and selector schemas for all 12 providers, including the six standalone releases. Review connector cross-field rules in the generator when changing schema versions.
 
 ## Release channels
 
