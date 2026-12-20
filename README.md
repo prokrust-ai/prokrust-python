@@ -76,7 +76,31 @@ The shared workflow checks the merge and tags its second parent, the reviewed
 main commit. The first version is `v0.1.0-rc.1` or `v0.1.0`. Subsequent
 promotions follow the [shared version rules](https://github.com/prokrust-ai/github-workflows).
 
-The initial workflow pin tracks [control SDK support](https://github.com/prokrust-ai/github-workflows/pull/12).
-Before the first promotion, switch to the reviewed release of those workflows
-and complete release App and identity federation enrollment.
-The tag workflow creates a GitHub Release. Registry publication is separate.
+The [shared workflow v1.2.0](https://github.com/prokrust-ai/github-workflows/tree/v1.2.0)
+verifies the protected tag and creates the GitHub Release. The package build
+then maps the tag to a PEP 440 version in the runner checkout. For example,
+`v0.1.0-rc.1` becomes `0.1.0rc1` and `v0.1.0` becomes `0.1.0`.
+
+### Set up PyPI
+
+1. Restrict the GitHub environment `pypi` to protected release tags. Complete
+   release App and promotion identity enrollment before promoting.
+2. In a PyPI account with two-factor authentication, register a
+   [pending trusted publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+   for project `prokrust`, owner `prokrust-ai`, repository `prokrust-python`,
+   workflow filename `publish.yml` and environment `pypi`. For an existing
+   project, add the same publisher in its Publishing settings. A pending
+   publisher does not reserve a name.
+3. After the first upload, confirm project ownership and the permanent
+   publisher. The upload job uses GitHub OIDC and needs no PyPI token.
+
+The build runs without publishing access. It checks metadata and imports
+both the wheel and source distribution from separate clean environments.
+Only the isolated upload job requests a PyPI credential. A final job checks
+both PyPI SHA-256 digests and installs the exact version in a new environment.
+
+If an upload is interrupted, inspect the files and hashes on PyPI and rerun
+**all jobs** on the original protected tag event. A fresh comparison selects
+only missing files. A different digest, unexpected file or yanked release stops
+publication. Investigate discrepancies before promoting a new version. Never
+move a release tag or overwrite a distribution.
