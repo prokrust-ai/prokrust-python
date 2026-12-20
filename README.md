@@ -1,6 +1,17 @@
 # Prokrust for Python
 
-Read a workspace, submit training runs and preview batch predictions from Python 3.11 or newer. Install from a checkout with `python -m pip install .`. No protobuf compiler or Kubernetes client is required at runtime.
+Read a workspace, submit training runs and preview batch predictions from Python 3.11 or newer. No protobuf compiler or Kubernetes client is required at runtime.
+
+## Install
+
+In a virtual environment, install the release candidate from [PyPI](https://pypi.org/project/prokrust/) and check the installed version.
+
+```sh
+python -m pip install "prokrust==0.1.0rc2"
+python -m pip show prokrust
+```
+
+The Git tag `v0.1.0-rc.2` corresponds to `0.1.0rc2` on PyPI. To install from a checkout, run `python -m pip install .`.
 
 ## Read tables
 
