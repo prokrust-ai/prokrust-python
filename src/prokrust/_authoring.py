@@ -4,12 +4,14 @@ import base64
 import json
 from dataclasses import dataclass
 
+from ._model import checked_fields
 from .api.v1alpha1.providers_pb2 import (
     ConnectionType,
     SourceConnectionRef,
-    SourceSelector,
 )
+from .api.v1alpha1.providers_pb2 import SourceSelector as WireSelector
 from .api.v1alpha1.service_pb2 import Resource
+from .models import ConnectionSpec, SourceSelector, _provider
 
 SELECTOR_LIMIT = 64 * 1024
 CONNECTION_LIMIT = 256 * 1024
@@ -61,9 +63,9 @@ def _invalid_constant(_: str):
     raise ValueError("Non-finite JSON number")
 
 
-def json_object(data: bytes, limit: int | None = None) -> dict:
-    if not isinstance(data, bytes) or (limit is not None and len(data) > limit):
-        raise ValueError("Expected UTF-8 JSON bytes within the provider API limits")
+def json_object(data: bytes) -> dict:
+    if not isinstance(data, bytes):
+        raise ValueError("Expected UTF-8 JSON bytes")
     try:
         value = json.loads(data.decode("utf-8"), parse_constant=_invalid_constant)
     except (ValueError, RecursionError):
@@ -73,10 +75,31 @@ def json_object(data: bytes, limit: int | None = None) -> dict:
     return value
 
 
-def check_selector(selector: SourceSelector) -> None:
-    if not isinstance(selector, SourceSelector) or not selector.schema_version.strip():
-        raise ValueError("A versioned source selector is required")
-    json_object(selector.config_json, SELECTOR_LIMIT)
+def _encode(model, expected, limit: int) -> bytes:
+    fields = checked_fields(model, expected)
+    data = json.dumps(
+        fields, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode()
+    if len(data) > limit:
+        raise ValueError("Provider payload exceeds the API limit")
+    return data
+
+
+def connection_spec(kind: ConnectionType, spec: ConnectionSpec) -> bytes:
+    _, expected, _ = _provider(kind.api_version, kind.kind)
+    return _encode(spec, expected, CONNECTION_LIMIT)
+
+
+def selector_request(kind: ConnectionType, selector: SourceSelector) -> WireSelector:
+    if type(selector) is not SourceSelector:
+        raise TypeError("Expected a typed SourceSelector")
+    version, _, expected = _provider(kind.api_version, kind.kind)
+    if selector.schema_version != version:
+        raise ValueError("Selector schema version does not match connection type")
+    return WireSelector(
+        schema_version=version,
+        config_json=_encode(selector.config, expected, SELECTOR_LIMIT),
+    )
 
 
 @dataclass(frozen=True)
@@ -99,7 +122,8 @@ class SourcePage:
     response_json: bytes
 
 
-def source_page(data: bytes, previous: bytes) -> SourcePage:
+def source_page(data: bytes, previous: bytes, kind: ConnectionType) -> SourcePage:
+    version, _, expected = _provider(kind.api_version, kind.kind)
     page = json_object(data)
     entries = []
     try:
@@ -114,11 +138,13 @@ def source_page(data: bytes, previous: bytes) -> SourcePage:
             selector = None
             if "selector" in item or selectable or children:
                 raw = item["selector"]
+                data_bytes = base64.b64decode(raw["canonicalJson"], validate=True)
+                if raw["schemaVersion"] != version or len(data_bytes) > SELECTOR_LIMIT:
+                    raise ValueError("Unsupported selector")
                 selector = SourceSelector(
-                    schema_version=raw["schemaVersion"],
-                    config_json=base64.b64decode(raw["canonicalJson"], validate=True),
+                    schema_version=version,
+                    config=expected.model_validate_json(data_bytes),
                 )
-                check_selector(selector)
             entries.append(
                 SourceEntry(
                     item.get("displayName", ""),

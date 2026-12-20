@@ -3,9 +3,11 @@ from sdk_helpers import (
     CATALOG,
     CURRENT,
     IDENTITY,
+    SPECS,
     TARGET,
     TRAINING,
     client,
+    example,
     invoke,
     sent,
 )
@@ -25,7 +27,6 @@ from prokrust.api.v1alpha1.service_pb2 import ArtifactFile
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_control_resource_routes(server, asynchronous):
     settings, calls, replies = server
-    spec = {"nested": {"retain": ["literal", None, True]}}
     async with client(settings, asynchronous) as c:
         for rpc, method in {
             "CatalogService/CreateArtifactStore": c.create_artifact_store,
@@ -70,11 +71,14 @@ async def test_control_resource_routes(server, asynchronous):
                 )
                 name = "default" if fixed else "item"
                 replies.append((200, dict(CURRENT, name=name)))
-                values = {"spec": spec} if verb.startswith("Create") else {}
+                kind = verb.removeprefix("Create")
+                values = {"spec": example(kind)} if verb.startswith("Create") else {}
                 args = () if fixed else (name,)
                 result = await invoke(method, *args, **values)
                 assert result.name == name and result.uid == "u"
-                expected = dict(namespace="work", name=name, **values)
+                expected = dict(namespace="work", name=name)
+                if values:
+                    expected["spec"] = SPECS[kind + "Spec"]
             assert calls[-1] == sent(rpc, expected)
         assert len(calls) == 26
 
@@ -96,7 +100,7 @@ def test_pages_and_write_failure(server):
         with pytest.raises(ValueError):
             c.list_inference_endpoints(page_size=501)
         with pytest.raises(ConnectError) as exc:
-            c.create_table_snapshot("item", {})
+            c.create_table_snapshot("item", example("TableSnapshot"))
         assert exc.value.code == Code.UNAVAILABLE
     assert len(calls) == 3
 

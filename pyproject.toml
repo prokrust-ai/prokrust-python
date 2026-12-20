@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
-dependencies = ["connectrpc>=0.14.0,<0.15", "protobuf>=7.35.1,<8", "pyqwest>=0.16,<0.17"]
+dependencies = ["connectrpc>=0.14.0,<0.15", "protobuf>=7.35.1,<8", "pyqwest>=0.16,<0.17", "pydantic>=2.11,<3"]
 
 [project.urls]
 Repository = "https://github.com/prokrust-ai/prokrust-python"

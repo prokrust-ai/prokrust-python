@@ -6,10 +6,12 @@ from sdk_helpers import (
     CURRENT,
     IDENTITY,
     PREDICTION,
+    SPECS,
     TARGET,
     TRAINING,
     VERSION,
     client,
+    example,
     invoke,
     sent,
 )
@@ -22,6 +24,7 @@ from prokrust import (
     ConnectError,
     ConnectionType,
     Resource,
+    models,
 )
 
 CHANGED = dict(IDENTITY, resourceVersion="reviewed/rv")
@@ -48,7 +51,6 @@ async def test_lifecycle_routes(server, asynchronous):
             PREDICTION: "PredictionRun InferenceEndpoint",
         },
     }
-    spec = {"preserved": {"nested": ["a", True, None]}}
     async with client(settings, asynchronous) as c:
         expected = []
         for action, services in groups.items():
@@ -58,7 +60,7 @@ async def test_lifecycle_routes(server, asynchronous):
                     method = getattr(
                         c, re.sub("([A-Z])", r"_\1", rpc).lower().lstrip("_")
                     )
-                    values = {"spec": spec} if action == "Update" else {}
+                    values = {"spec": example(kind)} if action == "Update" else {}
                     response = (
                         dict(deletionRequested=True, resource=CURRENT)
                         if action == "Delete"
@@ -70,6 +72,8 @@ async def test_lifecycle_routes(server, asynchronous):
                         assert result.deletion_requested
                     else:
                         assert result.resource_version == "reviewed/rv"
+                    if values:
+                        values["spec"] = SPECS[kind + "Spec"]
                     expected.append(sent(service + rpc, dict(CURRENT, **values)))
         assert calls == expected
 
@@ -113,7 +117,7 @@ async def test_retries(server, asynchronous):
     settings, calls, replies = server
     intent = "retry-123"
     ref = dict(kind="TableSnapshot", name="item", uid="u")
-    resources = {"requests": {"cpu": "2"}}
+    resources = {"limits": {"cpu": "2"}}
     build = dict(
         CHANGED,
         name="build-1",
@@ -127,7 +131,7 @@ async def test_retries(server, asynchronous):
             "TableSnapshot",
             Resource(**IDENTITY),
             intent,
-            resources=resources,
+            resources=models.RetryResources(**resources),
             placement_template="standard-cpu",
         )
         assert result.uid == "build-uid"
@@ -138,7 +142,7 @@ async def test_retries(server, asynchronous):
             command_id=intent,
             sequence=2,
             failed_build_refs=[BuildAttemptReference(**attempt)],
-            resource_overrides={"$graph": resources},
+            resource_overrides={"$graph": models.RetryResources(**resources)},
         )
         assert calls == [
             sent(
@@ -195,7 +199,7 @@ def test_invalid_inputs_do_not_send(server):
             c.set_resource_title("Table", TARGET)
         with pytest.raises(TypeError):
             c.update_table(TARGET, None)
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError):
             c.update_graph(TARGET, {"huge": 2**54})
         with pytest.raises(ValueError):
             c.retry_snapshot("TableSnapshot", TARGET, "BAD-ID")

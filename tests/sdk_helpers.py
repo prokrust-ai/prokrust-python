@@ -1,7 +1,9 @@
+import json
 from contextlib import asynccontextmanager
 from inspect import isawaitable
+from pathlib import Path
 
-from prokrust import AsyncClient, Client, Resource
+from prokrust import AsyncClient, Client, Resource, models
 
 IDENTITY = dict(namespace="work", name="item", uid="u")
 VERSION = "001:rv/+=="
@@ -29,3 +31,12 @@ async def invoke(method, *args, **kwargs):
 
 def sent(path, body):
     return ("/prokrust.api.v1alpha1." + path, "Bearer test", body)
+
+
+# Complete, schema-valid request examples for the fourteen writable resources.
+SPECS = json.loads(Path(__file__).with_name("specs.json").read_text())
+
+
+def example(kind: str):
+    name = kind + "Spec"
+    return getattr(models, name).model_validate(SPECS[name])

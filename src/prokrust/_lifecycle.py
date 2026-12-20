@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 from threading import Lock
 
 from ._common import Config, spec_object
+from ._model import checked_fields
 from .api.v1alpha1 import service_pb2 as pb
+from .models import RetryResources
 
 TITLE_KINDS = frozenset(
     {
@@ -64,7 +66,7 @@ def snapshot_request(
     kind: str,
     resource: pb.Resource,
     request_id: str,
-    resources: dict | None,
+    resources: RetryResources | None,
     placement_template: str | None,
 ) -> pb.RetrySnapshotRequest:
     if kind not in ("TableSnapshot", "GraphSnapshot") or not re.fullmatch(
@@ -77,7 +79,9 @@ def snapshot_request(
         **config.identity(resource), kind=kind, request_id=request_id
     )
     if resources is not None:
-        request.resources.CopyFrom(spec_object(resources))
+        request.resources.CopyFrom(
+            spec_object(checked_fields(resources, RetryResources))
+        )
     if placement_template is not None:
         if not isinstance(placement_template, str) or not placement_template.strip():
             raise ValueError("Missing placement template name")
@@ -110,7 +114,7 @@ def preparation_request(
     command_id: str,
     sequence: int,
     failed_build_refs: list[pb.BuildAttemptReference],
-    resource_overrides: dict[str, dict] | None,
+    resource_overrides: dict[str, RetryResources] | None,
 ) -> pb.RetrySnapshotPreparationRequest:
     if (
         not isinstance(command_id, str)
@@ -144,7 +148,9 @@ def preparation_request(
         for step, spec in resource_overrides.items():
             if not step.strip():
                 raise ValueError("Missing step in resource overrides")
-            request.resource_overrides[step].CopyFrom(spec_object(spec))
+            request.resource_overrides[step].CopyFrom(
+                spec_object(checked_fields(spec, RetryResources))
+            )
     return request
 
 
