@@ -34,6 +34,19 @@ with Client(**settings) as client:
 
 The SDK reloads the token on every call, including pagination and polling. You may instead pass a synchronous `ksa_token` callback returning just the token. Keep credentials out of notebooks and logs. Both clients use Connect JSON over HTTPS, disable redirects and have no browser or SSO flow. Supply `ca_cert` as PEM bytes to trust a private CA.
 
+## Prepare inputs from scratch
+
+The [Synthetic example](examples/authoring.py) requires this checkout. The published RC2 predates these methods. Use a disposable workspace with Synthetic enabled, artifact access and a ServiceAccount allowed to create and read these resources. Configure the three environment variables above. The example uses compute and storage and leaves all resources in place. Start with unused names.
+
+```sh
+python -m pip install .
+python examples/authoring.py
+```
+
+The example discovers the connection type and default selector, creates `fixture` and waits for `RuntimeReady`, `ArtifactAccessReady` and `AcceptingNewScans`. It probes the connection, browses and inspects the Events source, then creates `events`, `reference`, `event-graph` and `predict-reading`. It previews and creates the `event-data` snapshot preparation. Preview is advisory and has no UID. Each wait checks the created UID and current generation. The example stops polling after 30 minutes. On interruption inspect existing resources by name and UID before attempting another create.
+
+Both clients implement these operations. For other providers, use the connection form and selector schema from `list_connector_providers()` and check the provider's capabilities. Pass raw UTF-8 JSON bytes to `create_source_connection`. Use `get_source_connection` or iterate `list_source_connections` to read connections by registered type. Discovery requires that type and the current resource with its UID. `probe_source_connection` and `inspect_connector_source` return the original connector ProtoJSON bytes. `browse_connector_sources` returns entries with decoded selectors, opaque `next_page_token` bytes and the complete `response_json`.
+
 ## Train and preview
 
 Start with an existing prediction query and a successful snapshot preparation. Prepare two JSON files with the respective TrainingRun and PredictionRun `spec` objects. Set the prediction's model source to the training run named below. Use unused names for both runs.
@@ -77,7 +90,7 @@ Await single results and use `async for` on list and file iterators. Durations a
 
 In a fresh virtual environment, run `python -m pip install -e . -r requirements-dev.txt`, then `scripts/check.sh`. The scripts use Bash, curl, jq, tar and OpenSSL. Tests run against local TLS fixtures.
 
-[The schema pin](sdk.lock.json) selects all five control services. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code and blocking facade.
+[The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps 27 RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code and blocking facade.
 
 ## Release channels
 
