@@ -12,16 +12,17 @@ from connectrpc.errors import ConnectError
 
 from . import _lifecycle as life
 from . import _reads as reads
+from . import models
 from ._authoring import (
-    CONNECTION_LIMIT,
     SELECTOR_LIMIT,
     SourcePage,
     check_name,
-    check_selector,
     check_type,
     checked_resource,
     connection_ref,
+    connection_spec,
     json_object,
+    selector_request,
     source_page,
 )
 from ._common import (
@@ -33,6 +34,7 @@ from ._common import (
     succeeded,
 )
 from ._lifecycle import DeletionReview
+from ._model import Spec, checked_fields
 from ._reads import LicenseScope
 from ._streams import Download, LogTarget, log_request, validate_event, watch_identity
 from .api.v1alpha1 import (
@@ -43,7 +45,8 @@ from .api.v1alpha1 import (
 )
 from .api.v1alpha1 import licensing_pb2 as lic
 from .api.v1alpha1 import service_pb2 as pb
-from .api.v1alpha1.providers_pb2 import ConnectionType, SourceSelector
+from .api.v1alpha1.providers_pb2 import ConnectionType
+from .models import SourceSelector
 
 
 class Client:
@@ -146,11 +149,19 @@ class Client:
         return checked_resource(response, namespace, name)
 
     def _submit(
-        self, method, name: str, spec: dict, *, preview: bool = False
+        self,
+        method,
+        name: str,
+        spec: Spec,
+        expected: type[Spec],
+        *,
+        preview: bool = False,
     ) -> pb.Resource:
         check_name(name)
         namespace = self._config.namespace
-        response = self._call(method, create_request(namespace, name, spec))
+        response = self._call(
+            method, create_request(namespace, name, checked_fields(spec, expected))
+        )
         return checked_resource(response, namespace, name, preview=preview)
 
     def get_prediction_query(self, name: str) -> pb.Resource:
@@ -159,34 +170,58 @@ class Client:
     def get_snapshot_preparation(self, name: str) -> pb.Resource:
         return self._get(self._catalog.get_snapshot_preparation, name)
 
-    def create_table(self, name: str, spec: dict) -> pb.Resource:
-        return self._submit(self._catalog.create_table, name, spec)
+    def create_table(self, name: str, spec: models.TableSpec) -> pb.Resource:
+        return self._submit(
+            self._catalog.create_table, name, spec, models.TableSpec
+        )
 
-    def create_graph(self, name: str, spec: dict) -> pb.Resource:
-        return self._submit(self._catalog.create_graph, name, spec)
+    def create_graph(self, name: str, spec: models.GraphSpec) -> pb.Resource:
+        return self._submit(
+            self._catalog.create_graph, name, spec, models.GraphSpec
+        )
 
     def get_graph(self, name: str) -> pb.Resource:
         return self._get(self._catalog.get_graph, name)
 
-    def create_prediction_query(self, name: str, spec: dict) -> pb.Resource:
-        return self._submit(self._catalog.create_prediction_query, name, spec)
-
-    def preview_snapshot_preparation(self, name: str, spec: dict) -> pb.Resource:
-        """Return an advisory preview without persisting a resource or reserving capacity."""
+    def create_prediction_query(
+        self, name: str, spec: models.PredictionQuerySpec
+    ) -> pb.Resource:
         return self._submit(
-            self._catalog.preview_snapshot_preparation, name, spec, preview=True
+            self._catalog.create_prediction_query,
+            name,
+            spec,
+            models.PredictionQuerySpec,
         )
 
-    def create_snapshot_preparation(self, name: str, spec: dict) -> pb.Resource:
-        return self._submit(self._catalog.create_snapshot_preparation, name, spec)
+    def preview_snapshot_preparation(
+        self, name: str, spec: models.SnapshotPreparationSpec
+    ) -> pb.Resource:
+        """Return an advisory preview without persisting a resource or reserving capacity."""
+        return self._submit(
+            self._catalog.preview_snapshot_preparation,
+            name,
+            spec,
+            models.SnapshotPreparationSpec,
+            preview=True,
+        )
+
+    def create_snapshot_preparation(
+        self, name: str, spec: models.SnapshotPreparationSpec
+    ) -> pb.Resource:
+        return self._submit(
+            self._catalog.create_snapshot_preparation,
+            name,
+            spec,
+            models.SnapshotPreparationSpec,
+        )
 
     def create_source_connection(
-        self, kind: ConnectionType, name: str, spec_json: bytes
+        self, kind: ConnectionType, name: str, spec: models.ConnectionSpec
     ) -> pb.Resource:
-        """Submit a provider spec once, preserving the original UTF-8 JSON bytes."""
+        """Create a connection using the discovered type and its matching spec."""
         check_type(kind)
         check_name(name)
-        json_object(spec_json, CONNECTION_LIMIT)
+        spec_json = connection_spec(kind, spec)
         namespace = self._config.namespace
         request = providers_pb2.CreateSourceConnectionRequest(
             namespace=namespace, type=kind, name=name, spec_json=spec_json
@@ -258,29 +293,26 @@ class Client:
             or len(page_token) > SELECTOR_LIMIT
         ):
             raise ValueError("Invalid browse size or page token")
-        if parent is not None:
-            check_selector(parent)
         namespace = self._config.namespace
         request = providers_pb2.BrowseConnectorSourcesRequest(
             namespace=namespace,
             connection=connection_ref(namespace, kind, connection),
-            parent=parent,
+            parent=selector_request(kind, parent) if parent is not None else None,
             page_size=page_size,
             page_token=page_token,
         )
         response = self._call(self._providers.browse_connector_sources, request)
-        return source_page(response.response_json, page_token)
+        return source_page(response.response_json, page_token, kind)
 
     def inspect_connector_source(
         self, kind: ConnectionType, connection: pb.Resource, selector: SourceSelector
     ) -> bytes:
         """Inspect an advertised selector and return the connector's original ProtoJSON."""
-        check_selector(selector)
         namespace = self._config.namespace
         request = providers_pb2.InspectConnectorSourceRequest(
             namespace=namespace,
             connection=connection_ref(namespace, kind, connection),
-            selector=selector,
+            selector=selector_request(kind, selector),
         )
         response = self._call(self._providers.inspect_connector_source, request)
         json_object(response.response_json)
@@ -593,9 +625,12 @@ class Client:
             timeout,
         )
 
-    def _update(self, method, resource: pb.Resource, spec: dict) -> pb.Resource:
+    def _update(
+        self, method, resource: pb.Resource, spec: Spec, expected: type[Spec]
+    ) -> pb.Resource:
         request = pb.UpdateResourceRequest(
-            **life.versioned(self._config, resource), spec=spec_object(spec)
+            **life.versioned(self._config, resource),
+            spec=spec_object(checked_fields(spec, expected)),
         )
         return life.checked(request, self._call(method, request))
 
@@ -636,7 +671,7 @@ class Client:
         resource: pb.Resource,
         request_id: str,
         *,
-        resources: dict | None = None,
+        resources: models.RetryResources | None = None,
         placement_template: str | None = None,
     ) -> pb.Resource:
         """Start or recover one SnapshotBuild. Reuse the ID only for an identical intent."""
@@ -654,7 +689,7 @@ class Client:
         command_id: str,
         sequence: int,
         failed_build_refs: list[pb.BuildAttemptReference],
-        resource_overrides: dict[str, dict] | None = None,
+        resource_overrides: dict[str, models.RetryResources] | None = None,
     ) -> pb.Resource:
         """Submit one explicit retry command for failed preparation steps."""
         request = life.preparation_request(
@@ -719,32 +754,58 @@ class Client:
             self._call(self.training._service.delete_training_study, request),
         )
 
-    def update_table(self, resource: pb.Resource, spec: dict) -> pb.Resource:
-        return self._update(self._catalog.update_table, resource, spec)
-
-    def update_graph(self, resource: pb.Resource, spec: dict) -> pb.Resource:
-        return self._update(self._catalog.update_graph, resource, spec)
-
-    def update_prediction_query(
-        self, resource: pb.Resource, spec: dict
-    ) -> pb.Resource:
-        return self._update(self._catalog.update_prediction_query, resource, spec)
-
-    def update_ballista_cluster(
-        self, resource: pb.Resource, spec: dict
-    ) -> pb.Resource:
-        return self._update(self._catalog.update_ballista_cluster, resource, spec)
-
-    def update_prokrust_policy(
-        self, resource: pb.Resource, spec: dict
-    ) -> pb.Resource:
-        return self._update(self._catalog.update_prokrust_policy, resource, spec)
-
-    def update_inference_endpoint(
-        self, resource: pb.Resource, spec: dict
+    def update_table(
+        self, resource: pb.Resource, spec: models.TableSpec
     ) -> pb.Resource:
         return self._update(
-            self.predictions._service.update_inference_endpoint, resource, spec
+            self._catalog.update_table, resource, spec, models.TableSpec
+        )
+
+    def update_graph(
+        self, resource: pb.Resource, spec: models.GraphSpec
+    ) -> pb.Resource:
+        return self._update(
+            self._catalog.update_graph, resource, spec, models.GraphSpec
+        )
+
+    def update_prediction_query(
+        self, resource: pb.Resource, spec: models.PredictionQuerySpec
+    ) -> pb.Resource:
+        return self._update(
+            self._catalog.update_prediction_query,
+            resource,
+            spec,
+            models.PredictionQuerySpec,
+        )
+
+    def update_ballista_cluster(
+        self, resource: pb.Resource, spec: models.BallistaClusterSpec
+    ) -> pb.Resource:
+        return self._update(
+            self._catalog.update_ballista_cluster,
+            resource,
+            spec,
+            models.BallistaClusterSpec,
+        )
+
+    def update_prokrust_policy(
+        self, resource: pb.Resource, spec: models.ProkrustPolicySpec
+    ) -> pb.Resource:
+        return self._update(
+            self._catalog.update_prokrust_policy,
+            resource,
+            spec,
+            models.ProkrustPolicySpec,
+        )
+
+    def update_inference_endpoint(
+        self, resource: pb.Resource, spec: models.InferenceEndpointSpec
+    ) -> pb.Resource:
+        return self._update(
+            self.predictions._service.update_inference_endpoint,
+            resource,
+            spec,
+            models.InferenceEndpointSpec,
         )
 
     def cancel_table_snapshot(self, resource: pb.Resource) -> pb.Resource:
@@ -857,34 +918,75 @@ class Client:
         reads.check_resources(self._config, page.resources)
         return page
 
-    def create_artifact_store(self, spec: dict) -> pb.Resource:
-        return self._submit(self._catalog.create_artifact_store, "default", spec)
-
-    def create_ballista_cluster(self, spec: dict) -> pb.Resource:
+    def create_artifact_store(
+        self, spec: models.ArtifactStoreSpec
+    ) -> pb.Resource:
         return self._submit(
-            self._catalog.create_ballista_cluster, "default", spec
+            self._catalog.create_artifact_store,
+            "default",
+            spec,
+            models.ArtifactStoreSpec,
         )
 
-    def create_prokrust_policy(self, spec: dict) -> pb.Resource:
-        return self._submit(self._catalog.create_prokrust_policy, "default", spec)
-
-    def create_table_snapshot(self, name: str, spec: dict) -> pb.Resource:
-        return self._submit(self._catalog.create_table_snapshot, name, spec)
-
-    def create_graph_snapshot(self, name: str, spec: dict) -> pb.Resource:
-        return self._submit(self._catalog.create_graph_snapshot, name, spec)
-
-    def create_snapshot_build(self, name: str, spec: dict) -> pb.Resource:
-        return self._submit(self._catalog.create_snapshot_build, name, spec)
-
-    def create_training_study(self, name: str, spec: dict) -> pb.Resource:
+    def create_ballista_cluster(
+        self, spec: models.BallistaClusterSpec
+    ) -> pb.Resource:
         return self._submit(
-            self.training._service.create_training_study, name, spec
+            self._catalog.create_ballista_cluster,
+            "default",
+            spec,
+            models.BallistaClusterSpec,
         )
 
-    def create_inference_endpoint(self, name: str, spec: dict) -> pb.Resource:
+    def create_prokrust_policy(
+        self, spec: models.ProkrustPolicySpec
+    ) -> pb.Resource:
         return self._submit(
-            self.predictions._service.create_inference_endpoint, name, spec
+            self._catalog.create_prokrust_policy,
+            "default",
+            spec,
+            models.ProkrustPolicySpec,
+        )
+
+    def create_table_snapshot(
+        self, name: str, spec: models.TableSnapshotSpec
+    ) -> pb.Resource:
+        return self._submit(
+            self._catalog.create_table_snapshot, name, spec, models.TableSnapshotSpec
+        )
+
+    def create_graph_snapshot(
+        self, name: str, spec: models.GraphSnapshotSpec
+    ) -> pb.Resource:
+        return self._submit(
+            self._catalog.create_graph_snapshot, name, spec, models.GraphSnapshotSpec
+        )
+
+    def create_snapshot_build(
+        self, name: str, spec: models.SnapshotBuildSpec
+    ) -> pb.Resource:
+        return self._submit(
+            self._catalog.create_snapshot_build, name, spec, models.SnapshotBuildSpec
+        )
+
+    def create_training_study(
+        self, name: str, spec: models.TrainingStudySpec
+    ) -> pb.Resource:
+        return self._submit(
+            self.training._service.create_training_study,
+            name,
+            spec,
+            models.TrainingStudySpec,
+        )
+
+    def create_inference_endpoint(
+        self, name: str, spec: models.InferenceEndpointSpec
+    ) -> pb.Resource:
+        return self._submit(
+            self.predictions._service.create_inference_endpoint,
+            name,
+            spec,
+            models.InferenceEndpointSpec,
         )
 
     def get_artifact_store(self) -> pb.Resource:
@@ -1354,9 +1456,6 @@ class Runs(Resources):
         super().__init__(client, get, listing)
         self._create = create
 
-    def create(self, name: str, spec: dict) -> pb.Resource:
-        return self._client._submit(self._create, name, spec)
-
     def wait(
         self, run: pb.Resource, *, timeout: float = 1800, interval: float = 2
     ) -> pb.Resource:
@@ -1374,6 +1473,11 @@ class Runs(Resources):
 
 
 class Training(Runs):
+    def create(self, name: str, spec: models.TrainingRunSpec) -> pb.Resource:
+        return self._client._submit(
+            self._create, name, spec, models.TrainingRunSpec
+        )
+
     def __init__(self, client, service):
         super().__init__(
             client,
@@ -1394,6 +1498,11 @@ class Training(Runs):
 
 
 class Predictions(Runs):
+    def create(self, name: str, spec: models.PredictionRunSpec) -> pb.Resource:
+        return self._client._submit(
+            self._create, name, spec, models.PredictionRunSpec
+        )
+
     def __init__(self, client, service):
         super().__init__(
             client,

@@ -64,8 +64,10 @@ def consumer(version: str, spec: str) -> None:
                 "-I",
                 "-c",
                 "from importlib.metadata import version; "
-                "from prokrust import AsyncClient, Client, Resource; "
+                "from prokrust import AsyncClient, Client, Resource, models; "
                 f"assert version('prokrust') == '{version}'; "
+                "spec = models.SyntheticConnectionSpec(seed=1, partitions=2, rows_per_partition=3); "
+                "assert spec.model_dump(exclude_unset=True)['rowsPerPartition'] == 3; "
                 "assert Resource(name='demo').name == 'demo'",
             ],
             cwd=tmp,

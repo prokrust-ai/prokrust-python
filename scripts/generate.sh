@@ -19,6 +19,7 @@ import sys
 for path in Path(sys.argv[1]).rglob("*.py*"):
     path.write_text("\n".join(line.rstrip() for line in path.read_text().splitlines()) + "\n")
 PY
+python scripts/generate_models.py "$@"
 python scripts/sync.py "$@"
 if [[ ${1:-} == --check ]]; then
     diff -ru -x __pycache__ src/prokrust/api "$tmp/gen/prokrust/api"
