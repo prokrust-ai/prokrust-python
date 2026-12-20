@@ -84,13 +84,37 @@ async def read_tables(settings):
         return [t.name async for t in client.tables.list()]
 ```
 
-Await single results and use `async for` on list and file iterators. Durations are in seconds. The per-call default is 30 seconds. Both wait helpers default to 30 minutes.
+Await single results and use `async for` on list and file iterators. Durations are in seconds. The unary call default is 30 seconds. Both wait helpers default to 30 minutes.
+
+## Watch resources, read logs and verify files
+
+The [async stream example](examples/streams.py) uses this checkout. With the workspace variables above, set `PROKRUST_PREDICTION_RUN` to a successful run with retained logs and a published file up to 16 MiB. Run `python examples/streams.py` to inspect the initial snapshot, count up to ten recent log lines and verify the first file without printing its contents.
+
+Both clients accept a resource with a known UID or a name. Starting by name pins the UID from the initial snapshot. Here the blocking client reads one snapshot and the last ten lines of one target.
+
+```python
+from contextlib import closing
+
+with Client(**settings) as client:
+    with closing(client.watch_table_snapshot("events-snapshot")) as events:
+        snapshot = next(events).resource
+    targets = client.list_table_snapshot_log_targets(snapshot)
+    if targets:
+        for line in client.stream_table_snapshot_logs(snapshot, targets[0], tail_lines=10):
+            print(line.pod_name, line.container, len(line.line))
+```
+
+Watch methods exist for `training_run`, `training_study`, `prediction_run`, `inference_endpoint`, `table_snapshot`, `graph_snapshot` and `snapshot_build`. All except studies and endpoints have matching target listings and log streams. Keep targets with the original resource. Set `follow=True` for live updates. Zero tail lines starts at the beginning. The maximum tail is 10,000 lines.
+
+Iteration opens the stream with a fresh KSA token. Each stream allows up to 900 seconds and 4 MiB per message. Pass `timeout` in seconds to shorten the deadline. Use `closing` or `aclosing` to close early, or cancel the async task. Consume to the end to see late errors. Nothing reconnects automatically. Reopen a watch with the last resource to retain the UID and expect another snapshot. Reopening logs can repeat or skip lines.
+
+Pass the original resource and a `PublishedFile` from `list_table_snapshot_files` or `predictions.files` to `download_table_snapshot_file` or `download_prediction_run_file` respectively. Downloads buffer one file for up to 300 seconds. Both require matching manifest and file metadata, contiguous chunks no larger than 64 KiB, the declared size, SHA-256 and a clean end before returning bytes. Errors never return partial data.
 
 ## Development
 
 In a fresh virtual environment, run `python -m pip install -e . -r requirements-dev.txt`, then `scripts/check.sh`. The scripts use Bash, curl, jq, tar and OpenSSL. Tests run against local TLS fixtures.
 
-[The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps 27 RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code and blocking facade.
+[The schema pin](sdk.lock.json) selects all five services in [Control v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0). The SDK wraps 47 RPCs. Generated modules are under `prokrust.api.v1alpha1`. Eighteen legacy RPCs return unimplemented. Use the provider catalog for connections and source inspection, and the separate profile API for live table samples. After changing the pin or the native async facade, run `scripts/generate.sh` to refresh the wire code and blocking facade.
 
 ## Release channels
 

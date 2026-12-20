@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator, Callable
+from collections.abc import Generator, Iterator, Callable
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pyqwest
 from connectrpc.compat import google_protobuf_json_codec
+from connectrpc.errors import ConnectError
 
 from ._authoring import (
     CONNECTION_LIMIT,
@@ -21,6 +23,7 @@ from ._authoring import (
     source_page,
 )
 from ._common import Config, PublishedFile, create_request, positive, succeeded
+from ._streams import Download, LogTarget, log_request, validate_event, watch_identity
 from .api.v1alpha1 import providers_connect, providers_pb2, service_connect
 from .api.v1alpha1 import service_pb2 as pb
 from .api.v1alpha1.providers_pb2 import ConnectionType, SourceSelector
@@ -65,6 +68,18 @@ class Client:
         )
         self.predictions = Predictions(
             self, service_connect.PredictionServiceClientSync(base, **options)
+        )
+
+        # Keep the per-envelope bound off unary reports and resource pages.
+        stream_options = dict(options, read_max_bytes=4 * 1024 * 1024)
+        self._stream_catalog = service_connect.CatalogServiceClientSync(
+            base, **stream_options
+        )
+        self._stream_training = service_connect.TrainingServiceClientSync(
+            base, **stream_options
+        )
+        self._stream_prediction = service_connect.PredictionServiceClientSync(
+            base, **stream_options
         )
 
     def __enter__(self) -> Client:
@@ -252,6 +267,313 @@ class Client:
         json_object(response.response_json)
         return response.response_json
 
+    @contextmanager
+    def _stream(self, method, request, timeout):
+        limit = max(1, int(min(positive(timeout), 900) * 1000))
+        headers = self._config.headers()
+        try:
+            with closing(
+                method(request, headers=headers, timeout_ms=limit)
+            ) as responses:
+                yield responses
+        except ConnectError as exc:
+            if headers["Authorization"].removeprefix("Bearer ") in exc.message:
+                raise ConnectError(
+                    exc.code, "Stream error contained a credential"
+                ) from None
+            raise
+
+    def _watch(
+        self, method, identity, timeout
+    ) -> Generator[pb.WatchResourceResponse, None, None]:
+        request = pb.WatchResourceRequest(**identity)
+        previous = None
+        with self._stream(method, request, timeout) as responses:
+            for event in responses:
+                validate_event(event, identity, previous)
+                previous = event.type
+                yield event
+        if previous is None:
+            raise RuntimeError("Watch ended without a snapshot")
+
+    def _log_targets(self, method, kind, resource) -> list[LogTarget]:
+        identity = self._config.identity(resource)
+        page = self._call(method, pb.ListLogTargetsRequest(**identity))
+        targets = []
+        for item in page.targets:
+            if not item.pod_name.strip() or not item.container.strip():
+                raise RuntimeError("Invalid log target")
+            targets.append(
+                LogTarget(item.pod_name, item.container, item.phase, kind, **identity)
+            )
+        return targets
+
+    def _logs(
+        self, method, request, timeout
+    ) -> Generator[pb.StreamLogsResponse, None, None]:
+        with self._stream(method, request, timeout) as responses:
+            for line in responses:
+                if (
+                    line.pod_name != request.pod_name
+                    or line.container != request.container
+                ):
+                    raise RuntimeError("Log target changed")
+                yield line
+
+    def _files(
+        self, method, resource: pb.Resource, page_size: int
+    ) -> Iterator[PublishedFile]:
+        if not 0 <= page_size <= 100:
+            raise ValueError("File page size must be 0..100")
+        request = pb.ListArtifactFilesRequest(
+            **self._config.identity(resource), page_size=page_size
+        )
+        digest = ""
+        while True:
+            page = self._call(method, request)
+            if not page.manifest_digest or (digest and digest != page.manifest_digest):
+                raise RuntimeError("Missing or changed manifest")
+            digest = page.manifest_digest
+            if page.has_more and page.next_offset <= request.offset:
+                raise RuntimeError("File offset did not advance")
+            for item in page.files:
+                yield PublishedFile(digest, item)
+            if not page.has_more:
+                return
+            request.offset = page.next_offset
+
+    def list_table_snapshot_files(
+        self, snapshot: pb.Resource, *, page_size: int = 0
+    ) -> Iterator[PublishedFile]:
+        """Iterate over a single table snapshot manifest, fetching pages as needed."""
+        return self._files(self._catalog.list_table_snapshot_files, snapshot, page_size)
+
+    def _download(self, method, resource, entry, timeout) -> bytes:
+        if resource.deletion_timestamp:
+            raise ValueError("Resource is deleting")
+        download = Download(self._config.identity(resource), entry)
+        with self._stream(
+            method, download.request, min(positive(timeout), 300)
+        ) as responses:
+            for chunk in responses:
+                download.append(chunk)
+        return download.finish()
+
+    def download_table_snapshot_file(
+        self, snapshot: pb.Resource, entry: PublishedFile, *, timeout: float = 300
+    ) -> bytes:
+        """Return verified bytes for an entry from list_table_snapshot_files."""
+        return self._download(
+            self._stream_catalog.download_table_snapshot_file, snapshot, entry, timeout
+        )
+
+    def download_prediction_run_file(
+        self, run: pb.Resource, entry: PublishedFile, *, timeout: float = 300
+    ) -> bytes:
+        """Return verified bytes for an entry from predictions.files."""
+        return self._download(
+            self._stream_prediction.download_prediction_run_file, run, entry, timeout
+        )
+
+    def watch_table_snapshot(
+        self, resource: pb.Resource | str, *, timeout: float = 900
+    ) -> Generator[pb.WatchResourceResponse, None, None]:
+        """Watch one TableSnapshot by resource or pin its initial UID by name."""
+        return self._watch(
+            self._stream_catalog.watch_table_snapshot,
+            watch_identity(self._config.namespace, resource),
+            timeout,
+        )
+
+    def list_table_snapshot_log_targets(
+        self, resource: pb.Resource
+    ) -> list[LogTarget]:
+        """Discover the available TableSnapshot containers for this UID."""
+        return self._log_targets(
+            self._catalog.list_table_snapshot_log_targets, "TableSnapshot", resource
+        )
+
+    def stream_table_snapshot_logs(
+        self,
+        resource: pb.Resource,
+        target: LogTarget,
+        *,
+        tail_lines: int = 0,
+        follow: bool = False,
+        timeout: float = 900,
+    ) -> Generator[pb.StreamLogsResponse, None, None]:
+        """Stream this TableSnapshot target once. Zero tail_lines starts at the beginning."""
+        request = log_request(
+            "TableSnapshot", self._config.identity(resource), target, tail_lines, follow
+        )
+        return self._logs(
+            self._stream_catalog.stream_table_snapshot_logs, request, timeout
+        )
+
+    def watch_graph_snapshot(
+        self, resource: pb.Resource | str, *, timeout: float = 900
+    ) -> Generator[pb.WatchResourceResponse, None, None]:
+        """Watch one GraphSnapshot by resource or pin its initial UID by name."""
+        return self._watch(
+            self._stream_catalog.watch_graph_snapshot,
+            watch_identity(self._config.namespace, resource),
+            timeout,
+        )
+
+    def list_graph_snapshot_log_targets(
+        self, resource: pb.Resource
+    ) -> list[LogTarget]:
+        """Discover the available GraphSnapshot containers for this UID."""
+        return self._log_targets(
+            self._catalog.list_graph_snapshot_log_targets, "GraphSnapshot", resource
+        )
+
+    def stream_graph_snapshot_logs(
+        self,
+        resource: pb.Resource,
+        target: LogTarget,
+        *,
+        tail_lines: int = 0,
+        follow: bool = False,
+        timeout: float = 900,
+    ) -> Generator[pb.StreamLogsResponse, None, None]:
+        """Stream this GraphSnapshot target once. Zero tail_lines starts at the beginning."""
+        request = log_request(
+            "GraphSnapshot", self._config.identity(resource), target, tail_lines, follow
+        )
+        return self._logs(
+            self._stream_catalog.stream_graph_snapshot_logs, request, timeout
+        )
+
+    def watch_snapshot_build(
+        self, resource: pb.Resource | str, *, timeout: float = 900
+    ) -> Generator[pb.WatchResourceResponse, None, None]:
+        """Watch one SnapshotBuild by resource or pin its initial UID by name."""
+        return self._watch(
+            self._stream_catalog.watch_snapshot_build,
+            watch_identity(self._config.namespace, resource),
+            timeout,
+        )
+
+    def list_snapshot_build_log_targets(
+        self, resource: pb.Resource
+    ) -> list[LogTarget]:
+        """Discover the available SnapshotBuild containers for this UID."""
+        return self._log_targets(
+            self._catalog.list_snapshot_build_log_targets, "SnapshotBuild", resource
+        )
+
+    def stream_snapshot_build_logs(
+        self,
+        resource: pb.Resource,
+        target: LogTarget,
+        *,
+        tail_lines: int = 0,
+        follow: bool = False,
+        timeout: float = 900,
+    ) -> Generator[pb.StreamLogsResponse, None, None]:
+        """Stream this SnapshotBuild target once. Zero tail_lines starts at the beginning."""
+        request = log_request(
+            "SnapshotBuild", self._config.identity(resource), target, tail_lines, follow
+        )
+        return self._logs(
+            self._stream_catalog.stream_snapshot_build_logs, request, timeout
+        )
+
+    def watch_training_run(
+        self, resource: pb.Resource | str, *, timeout: float = 900
+    ) -> Generator[pb.WatchResourceResponse, None, None]:
+        """Watch one TrainingRun by resource or pin its initial UID by name."""
+        return self._watch(
+            self._stream_training.watch_training_run,
+            watch_identity(self._config.namespace, resource),
+            timeout,
+        )
+
+    def list_training_run_log_targets(
+        self, resource: pb.Resource
+    ) -> list[LogTarget]:
+        """Discover the available TrainingRun containers for this UID."""
+        return self._log_targets(
+            self.training._service.list_training_run_log_targets,
+            "TrainingRun",
+            resource,
+        )
+
+    def stream_training_run_logs(
+        self,
+        resource: pb.Resource,
+        target: LogTarget,
+        *,
+        tail_lines: int = 0,
+        follow: bool = False,
+        timeout: float = 900,
+    ) -> Generator[pb.StreamLogsResponse, None, None]:
+        """Stream this TrainingRun target once. Zero tail_lines starts at the beginning."""
+        request = log_request(
+            "TrainingRun", self._config.identity(resource), target, tail_lines, follow
+        )
+        return self._logs(
+            self._stream_training.stream_training_run_logs, request, timeout
+        )
+
+    def watch_prediction_run(
+        self, resource: pb.Resource | str, *, timeout: float = 900
+    ) -> Generator[pb.WatchResourceResponse, None, None]:
+        """Watch one PredictionRun by resource or pin its initial UID by name."""
+        return self._watch(
+            self._stream_prediction.watch_prediction_run,
+            watch_identity(self._config.namespace, resource),
+            timeout,
+        )
+
+    def list_prediction_run_log_targets(
+        self, resource: pb.Resource
+    ) -> list[LogTarget]:
+        """Discover the available PredictionRun containers for this UID."""
+        return self._log_targets(
+            self.predictions._service.list_prediction_run_log_targets,
+            "PredictionRun",
+            resource,
+        )
+
+    def stream_prediction_run_logs(
+        self,
+        resource: pb.Resource,
+        target: LogTarget,
+        *,
+        tail_lines: int = 0,
+        follow: bool = False,
+        timeout: float = 900,
+    ) -> Generator[pb.StreamLogsResponse, None, None]:
+        """Stream this PredictionRun target once. Zero tail_lines starts at the beginning."""
+        request = log_request(
+            "PredictionRun", self._config.identity(resource), target, tail_lines, follow
+        )
+        return self._logs(
+            self._stream_prediction.stream_prediction_run_logs, request, timeout
+        )
+
+    def watch_training_study(
+        self, resource: pb.Resource | str, *, timeout: float = 900
+    ) -> Generator[pb.WatchResourceResponse, None, None]:
+        """Watch one TrainingStudy by resource or pin its initial UID by name."""
+        return self._watch(
+            self._stream_training.watch_training_study,
+            watch_identity(self._config.namespace, resource),
+            timeout,
+        )
+
+    def watch_inference_endpoint(
+        self, resource: pb.Resource | str, *, timeout: float = 900
+    ) -> Generator[pb.WatchResourceResponse, None, None]:
+        """Watch one InferenceEndpoint by resource or pin its initial UID by name."""
+        return self._watch(
+            self._stream_prediction.watch_inference_endpoint,
+            watch_identity(self._config.namespace, resource),
+            timeout,
+        )
+
 
 class Resources:
     def __init__(self, client: Client, get, listing):
@@ -337,24 +659,9 @@ class Predictions(Runs):
     def files(
         self, run: pb.Resource, *, page_size: int = 0
     ) -> Iterator[PublishedFile]:
-        request = pb.ListArtifactFilesRequest(
-            **self._config.identity(run), page_size=page_size
+        return self._client._files(
+            self._service.list_prediction_run_files, run, page_size
         )
-        digest = ""
-        while True:
-            page = self._client._call(
-                self._service.list_prediction_run_files, request
-            )
-            if not page.manifest_digest or (digest and digest != page.manifest_digest):
-                raise RuntimeError("Missing or changed manifest")
-            digest = page.manifest_digest
-            for item in page.files:
-                yield PublishedFile(digest, item)
-            if not page.has_more:
-                return
-            if page.next_offset <= request.offset:
-                raise RuntimeError("File offset did not advance")
-            request.offset = page.next_offset
 
     def preview(
         self,

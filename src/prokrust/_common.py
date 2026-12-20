@@ -120,6 +120,10 @@ class Config:
         return {"Authorization": "Bearer " + token}
 
     def identity(self, run: Resource) -> dict[str, str]:
-        if not run.uid or not run.name or run.namespace != self.namespace:
-            raise ValueError("Expected a run UID and name in this namespace")
+        if (
+            not run.uid.strip()
+            or not run.name.strip()
+            or run.namespace != self.namespace
+        ):
+            raise ValueError("Expected a resource UID and name in this namespace")
         return {"namespace": self.namespace, "name": run.name, "uid": run.uid}
