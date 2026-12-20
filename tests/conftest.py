@@ -39,13 +39,41 @@ def server(tmp_path):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.headers.get("Transfer-Encoding") == "chunked":
+                raw = bytearray()
+                while size := int(self.rfile.readline(), 16):
+                    raw.extend(self.rfile.read(size))
+                    assert self.rfile.read(2) == b"\r\n"
+                self.rfile.readline()
+            else:
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.headers.get_content_type() == "application/connect+json":
+                assert raw[0] == 0 and int.from_bytes(raw[1:5], "big") == len(raw) - 5
+                raw = raw[5:]
+            body = json.loads(raw)
             assert self.headers["Connect-Protocol-Version"] == "1"
             assert body["namespace"] == "work"
             assert not self.headers.get("Cookie")
             calls.append((self.path, self.headers.get("Authorization"), body))
             status, payload = replies.pop(0)
             self.send_response(status)
+            if isinstance(payload, list):
+                self.send_header("Content-Type", "application/connect+json")
+                self.send_header(
+                    "Content-Length",
+                    str(sum(len(p) for p in payload if isinstance(p, bytes))),
+                )
+                self.end_headers()
+                for part in payload:
+                    if isinstance(part, threading.Event):
+                        part.wait(timeout=3)
+                        continue
+                    try:
+                        self.wfile.write(part)
+                        self.wfile.flush()
+                    except OSError:
+                        return  # The test cancelled the client.
+                return
             if status == 307:
                 self.send_header("Location", "/login")
             self.send_header("Content-Type", "application/json")
